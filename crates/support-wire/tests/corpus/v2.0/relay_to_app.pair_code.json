@@ -1,0 +1,12 @@
+{
+  "body": {
+    "code": "482 913",
+    "expires_ms": 1794000120000,
+    "type": "pair_code"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "body": {
+    "actor": "operator",
+    "client": "dashboard 1.0.0",
+    "type": "hello",
+    "wire": [
+      2,
+      0
+    ]
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

@@ -1,0 +1,68 @@
+{
+  "body": {
+    "entries": [
+      {
+        "at_ms": 1794000000000,
+        "index": 41,
+        "record": {
+          "action_id": "33333333333333333333333333333333",
+          "actor": "agent",
+          "args": {
+            "args": {
+              "kind": "tokens",
+              "value": [
+                "--days",
+                "30"
+              ]
+            }
+          },
+          "command": "toolkit.crashes",
+          "ended_ms": 1794000001500,
+          "exec_id": "22222222222222222222222222222222",
+          "kind": "toolkit",
+          "outcome": "2 stop codes",
+          "started_ms": 1794000000000,
+          "state": "done"
+        }
+      },
+      {
+        "at_ms": 1794000000010,
+        "index": 42,
+        "record": {
+          "action_id": "34343434343434343434343434343434",
+          "actor": "operator",
+          "args": {
+            "key": {
+              "kind": "recovery_key_withheld"
+            },
+            "password": {
+              "chars": 12,
+              "kind": "withheld"
+            },
+            "volume": {
+              "kind": "text",
+              "value": "D:"
+            }
+          },
+          "command": "bitlocker.unlock",
+          "exec_id": "23232323232323232323232323232323",
+          "kind": "session",
+          "progress": {
+            "done": 1,
+            "phase": "unlocking",
+            "total": 2
+          },
+          "started_ms": 1794000000000,
+          "state": "running"
+        }
+      }
+    ],
+    "from": 41,
+    "type": "journal_entries"
+  },
+  "ch": "action",
+  "v": [
+    2,
+    0
+  ]
+}

@@ -62,6 +62,7 @@ pub mod read_limit;
 pub mod reader;
 pub mod repair;
 pub mod restore;
+pub mod source_access;
 pub mod target;
 pub mod thumbcache;
 pub mod timed;
@@ -70,6 +71,15 @@ pub mod verify;
 pub mod wait;
 pub mod writer;
 pub mod zones;
+
+#[cfg(test)]
+use crate::tools::drives::device::disks_of_path;
+#[cfg(test)]
+#[path = "../../tests/support/recovery_disk_identity.rs"]
+mod test_disk_identity;
+#[cfg(test)]
+#[path = "../../tests/support/recovery_disks.rs"]
+mod test_disks;
 
 /// Why one read failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +147,23 @@ pub trait BlockSource: Send {
     /// run of failed reads; a source that is not a drive always answers.
     fn answering(&mut self) -> bool {
         true
+    }
+    /// Releases handles on a dropped physical source before its USB port can be cycled.
+    fn release_source_handles(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    /// A released physical source must be found again through the identity match.
+    fn source_handles_open(&self) -> bool {
+        true
+    }
+
+    /// Binds a physical source's existing handles to its run before cycling is available.
+    fn bind_access(&mut self, _access: source_access::SourceAccess) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn source_access(&self) -> Option<source_access::SourceAccess> {
+        None
     }
 }
 
@@ -1411,13 +1438,14 @@ mod tests {
     /// refused whatever was confirmed.
     #[test]
     fn a_doubt_is_confirmed_and_the_source_is_refused_still() {
-        let dir = std::env::temp_dir();
-        let on = crate::tools::drives::device::disks_of_path(&dir).unwrap()[0];
-        let disk = target::list_disks()
-            .unwrap()
-            .into_iter()
-            .find(|d| d.number == on && !d.serial.trim().is_empty() && !d.disk_id.is_empty())
-            .expect("the temporary folder's disk, with a serial number and a partition table");
+        let Some((scratch, disk)) = test_disk_identity::disk_with_serial(
+            "a_doubt_is_confirmed_and_the_source_is_refused_still",
+            true,
+        ) else {
+            return;
+        };
+        let dir = scratch.0.as_path();
+        let on = disk.number;
         // An image of a drive of this one's model and size whose serial number is not known.
         let look_alike = SourceId {
             model: disk.model.clone(),
@@ -1432,42 +1460,57 @@ mod tests {
             drives: vec![dest::Guarded::new(look_alike.clone(), None)],
             ..dest::Protected::default()
         };
+        // On a spanned volume, confirm any other look-alike disks before testing this one.
+        let confirmed_others: Vec<_> = disks_of_path(dir)
+            .unwrap()
+            .into_iter()
+            .filter(|&number| number != on)
+            .filter_map(|number| dest::Guard::of(&protected).refuses_disk(number))
+            .map(|refusal| {
+                assert!(!refusal.firm, "{refusal:?}");
+                refusal.key
+            })
+            .collect();
+        protected.granted.clone_from(&confirmed_others);
         let doubt = dest::Guard::of(&protected)
             .refuses_disk(on)
             .expect("a doubt");
         assert!(!doubt.firm, "{doubt:?}");
-        let refused = destination_refusal(&dir, &protected).unwrap_err();
+        let refused = destination_refusal(dir, &protected).unwrap_err();
         assert_eq!(refused.key, doubt.key);
         protected.granted.push(doubt.key.clone());
         assert_eq!(dest::Guard::of(&protected).refuses_disk(on), None);
-        assert!(check_destination(&dir, &protected).is_ok());
+        assert!(check_destination(dir, &protected).is_ok());
         // Its own partition table differs from the image's: no doubt to confirm.
         let other = dest::Protected {
             drives: vec![dest::Guarded::new(
                 look_alike.clone(),
                 Some("{00000000-0000-4000-8000-0000000000FF}".into()),
             )],
+            granted: confirmed_others.clone(),
             ..dest::Protected::default()
         };
-        assert!(check_destination(&dir, &other).is_ok());
+        assert!(check_destination(dir, &other).is_ok());
         // The same drive guarded again without its table (by a reader of it) takes the table
         // the other entry has.
         let lent = other.clone().join(dest::Protected {
             drives: vec![dest::Guarded::new(look_alike.clone(), None)],
             ..dest::Protected::default()
         });
-        assert!(check_destination(&dir, &lent).is_ok());
+        assert!(check_destination(dir, &lent).is_ok());
         let same = dest::Protected {
             drives: vec![dest::Guarded::new(look_alike, Some(disk.disk_id.clone()))],
+            granted: confirmed_others,
             ..dest::Protected::default()
         };
-        assert!(check_destination(&dir, &same).is_err());
+        let refused = destination_refusal(dir, &same).unwrap_err();
+        assert_eq!(refused.disk, on, "{refused:?}");
         // The drive being recovered, by its number or its serial number, is never confirmed.
         let mut by_number = dest::Protected::disk(on);
         by_number.granted = vec![doubt.key.clone(), format!("disk {on}")];
         let firm = dest::Guard::of(&by_number).refuses_disk(on).unwrap();
         assert!(firm.firm, "{firm:?}");
-        assert!(destination_refusal(&dir, &by_number).unwrap_err().firm);
+        assert!(destination_refusal(dir, &by_number).unwrap_err().firm);
         let own = SourceId {
             model: disk.model.clone(),
             serial: disk.serial.clone(),
@@ -1490,13 +1533,12 @@ mod tests {
 
     #[test]
     fn a_drive_source_is_refused_under_a_new_number() {
-        let dir = std::env::temp_dir();
-        let on = crate::tools::drives::device::disks_of_path(&dir).unwrap()[0];
-        let disk = target::list_disks()
-            .unwrap()
-            .into_iter()
-            .find(|d| d.number == on && !d.serial.trim().is_empty())
-            .expect("the temporary folder's disk, with a serial number");
+        let Some((scratch, disk)) = test_disk_identity::disk_with_serial(
+            "a_drive_source_is_refused_under_a_new_number",
+            false,
+        ) else {
+            return;
+        };
         let id = SourceId {
             model: disk.model.clone(),
             serial: disk.serial.clone(),
@@ -1510,8 +1552,12 @@ mod tests {
         let protected = Numbered(9999, id.clone()).protected();
         assert_eq!(protected.disks, [9999]);
         assert_eq!(protected.drives, [dest::Guarded::new(id, None)]);
-        let why = check_destination(&dir, &protected).unwrap_err();
+        let why = check_destination(&scratch.0, &protected).unwrap_err();
         assert!(why.contains("made from") || why.contains("disk"), "{why}");
+    }
+
+    #[test]
+    fn recovery_writers_use_their_readers_source_protection() {
         // A source that is no drive guards nothing of its own.
         assert_eq!(
             MemDisk::new(vec![0; 512]).protected(),
@@ -1588,6 +1634,7 @@ mod tests {
         assert!(read_map_beside(&img).is_err());
         // A map past the size limit is refused under either name, so maps are compared whole.
         let big = std::fs::File::create(&short).unwrap();
+        image::make_sparse(&big);
         big.set_len(MAP_MAX + 1).unwrap();
         drop(big);
         let large = locate_map(&img).unwrap_err();

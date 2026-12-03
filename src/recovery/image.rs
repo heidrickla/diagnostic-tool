@@ -1243,6 +1243,7 @@ pub struct Plan {
     pub unconfirmed: Option<String>,
     /// The technician confirmed, over a doubt shown, that the map is this drive's (`confirm`).
     pub confirmed: bool,
+    pub folder_proof: Option<super::dest::FolderProof>,
 }
 
 impl Plan {
@@ -1297,7 +1298,7 @@ pub fn space_of(folder: &Path) -> Result<(u64, String), String> {
 
 /// Refuses an image that will not fit: the space still needed must be free, and FAT cannot
 /// hold a file of 4 GiB or more.
-pub fn check_space(needed: u64, free: u64, file_system: &str, len: u64) -> Result<(), String> {
+fn check_space(needed: u64, free: u64, file_system: &str, len: u64) -> Result<(), String> {
     if file_system.to_ascii_uppercase().starts_with("FAT") && len > u64::from(u32::MAX) {
         return Err(format!(
             "the destination is {file_system}, which cannot hold a file over 4 GiB; the image needs {}",
@@ -1316,21 +1317,51 @@ pub fn check_space(needed: u64, free: u64, file_system: &str, len: u64) -> Resul
     Ok(())
 }
 
-/// Plans an image of `source` named `stem` in `folder`: refuses a destination on the
-/// source's disk, then picks up an earlier run's image and map, then checks the space.
-pub fn plan(source: &dyn BlockSource, folder: &Path, stem: &str) -> Result<Plan, String> {
-    check_destination(folder, &source.protected())?;
-    let (free, file_system) = space_of(folder)?;
-    plan_with(source, folder, stem, free, &file_system)
+#[derive(Debug)]
+pub enum PlanError {
+    Destination(String),
+    ImageOrMap(String),
 }
 
-/// `plan` after the destination rule, with the space given; for tests.
-pub fn plan_with(
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Destination(why) | Self::ImageOrMap(why) => f.write_str(why),
+        }
+    }
+}
+
+/// Plans an image and map using the caller's space reading. The destination guard runs
+/// before the space reader or any check of the existing image and map.
+pub fn plan(
+    source: &dyn BlockSource,
+    folder: &Path,
+    stem: &str,
+    read_space: impl FnOnce(&Path) -> Result<(u64, String), String>,
+) -> Result<Plan, PlanError> {
+    check_destination(folder, &source.protected()).map_err(PlanError::Destination)?;
+    let (free, file_system) = read_space(folder).map_err(PlanError::Destination)?;
+    let plan = plan_files(source, folder, stem, free).map_err(PlanError::ImageOrMap)?;
+    check_space(plan.needed, free, &file_system, plan.map.len()).map_err(PlanError::Destination)?;
+    Ok(plan)
+}
+
+#[cfg(test)]
+pub(super) fn plan_with(
     source: &dyn BlockSource,
     folder: &Path,
     stem: &str,
     free: u64,
     file_system: &str,
+) -> Result<Plan, String> {
+    plan(source, folder, stem, |_| Ok((free, file_system.into()))).map_err(|why| why.to_string())
+}
+
+fn plan_files(
+    source: &dyn BlockSource,
+    folder: &Path,
+    stem: &str,
+    free: u64,
 ) -> Result<Plan, String> {
     let this = source.identity();
     let mut image = folder.join(format!("{stem}.img"));
@@ -1380,7 +1411,6 @@ pub fn plan_with(
         (false, false) => (Map::new(len), false, None),
     };
     let needed = len - map.count(Status::Rescued);
-    check_space(needed, free, file_system, len)?;
     Ok(Plan {
         image,
         map_path,
@@ -1390,6 +1420,7 @@ pub fn plan_with(
         free,
         unconfirmed,
         confirmed: false,
+        folder_proof: None,
     })
 }
 
@@ -1903,6 +1934,8 @@ pub struct Progress {
     /// While the run waits for the drive to come back after it stopped answering: what to
     /// do. None while it reads.
     pub waiting: Mutex<Option<String>>,
+    /// A human replug is needed after a refusal, failure or the cycle grace period.
+    pub needs_replug: AtomicBool,
     /// While the run waits for the drive to cool: its temperature, when it was read, and the
     /// thresholds. None while it reads.
     pub cooling: Mutex<Option<String>>,
@@ -2264,7 +2297,7 @@ pub const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
 /// Marks a file sparse, so unread areas take no space. Fails quietly where the file system
 /// has no sparse files (exFAT, FAT).
-fn make_sparse(file: &File) {
+pub(super) fn make_sparse(file: &File) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_SPARSE;
     use windows_sys::Win32::System::IO::DeviceIoControl;
@@ -2313,7 +2346,7 @@ impl Rescue {
             }
         };
         let folder = guard
-            .base(parent)
+            .base_matching(parent, plan.folder_proof.as_ref())
             .map_err(|e| format!("{} could not be opened: {e}", parent.display()))?;
         let file = super::writer::open_image(&guard, &folder, name, plan.resumed)
             .map_err(|e| format!("{} could not be opened: {e}", plan.image.display()))?;
@@ -5642,15 +5675,20 @@ mod tests {
     /// The guard: an image on the disk being rescued is refused before anything is read.
     #[test]
     fn a_destination_on_the_source_disk_is_refused() {
+        const FREE: u64 = 128 << 20;
+        let space = |_: &Path| Ok((FREE, "NTFS".into()));
         let dir = folder("samedisk");
         let disks = crate::tools::drives::device::disks_of_path(&dir).unwrap();
         let source = OnDisk(MemDisk::new(data(1 << 20)), disks[0]);
-        let err = plan(&source, &dir, "image").unwrap_err();
+        let err = plan(&source, &dir, "image", space).unwrap_err().to_string();
         assert!(err.contains("the disk being recovered"), "{err}");
         assert!(source.0.reads.is_empty());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        let elsewhere = OnDisk(MemDisk::new(data(1 << 20)), 9999);
-        assert!(plan(&elsewhere, &dir, "image").is_ok());
+        let other_disk = (0..).find(|disk| !disks.contains(disk)).unwrap();
+        let elsewhere = OnDisk(MemDisk::new(data(1 << 20)), other_disk);
+        let plan =
+            plan(&elsewhere, &dir, "image", space).expect("the planner accepts a safe destination");
+        assert_eq!(plan.free, FREE);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -5658,20 +5696,17 @@ mod tests {
     /// that leads to the source disk by then, after the plan checked it by name, gets nothing.
     #[test]
     fn a_folder_changed_after_planning_gets_no_image() {
-        use crate::tools::drives::device::disks_of_path;
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"target\tmp");
-        std::fs::create_dir_all(&base).unwrap();
-        let planned = base.join(format!("diagtool-rescue-moved-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&planned);
+        let Some((source_fixture, destination, disk)) = crate::recovery::test_disks::other_disk(
+            "a_folder_changed_after_planning_gets_no_image",
+        ) else {
+            return;
+        };
+        let planned = destination.0.join("planned");
         std::fs::create_dir_all(&planned).unwrap();
-        let source_side = folder("moved-target");
-        let disk = disks_of_path(&source_side).unwrap()[0];
-        assert!(
-            !disks_of_path(&planned).unwrap().contains(&disk),
-            "the temporary folder and the target folder share disk {disk}; this test needs two disks"
-        );
+        let source_side = source_fixture.0.join("moved-target");
+        std::fs::create_dir(&source_side).unwrap();
         let source = OnDisk(MemDisk::new(data(1 << 20)), disk);
-        let plan = plan(&source, &planned, "image").unwrap();
+        let plan = plan_with(&source, &planned, "image", 128 << 20, "NTFS").unwrap();
         // The folder now leads to the source disk, as a changed mount point would.
         std::fs::remove_dir(&planned).unwrap();
         let made = std::process::Command::new("cmd")
@@ -6503,7 +6538,7 @@ mod tests {
                     flag.store(true, Ordering::Relaxed);
                 });
             }
-            let mut plan = plan(source.as_ref(), &folder, &stem).unwrap();
+            let mut plan = plan(source.as_ref(), &folder, &stem, space_of).unwrap();
             let resumed = plan.resumed;
             // A drive with no serial number (a virtual disk) resumes on the technician's
             // word that it is the same drive, which this test gives.
@@ -6971,7 +7006,7 @@ mod tests {
         let (resumed, doubled) = skip_once(&mut source);
         assert!(resumed && doubled >= 2 << 20, "{doubled}");
         for ext in ["img", "map"] {
-            std::fs::copy(
+            std::fs::rename(
                 other.join(format!("image.{ext}")),
                 dir.join(format!("image.{ext}")),
             )

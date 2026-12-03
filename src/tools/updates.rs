@@ -13,17 +13,7 @@ use crate::clock;
 use crate::events::{self, Event};
 
 pub const TOOL: Tool = Tool {
-    name: "updates",
-    summary: "Windows Update: last search and install, history, failures, pending restart",
-    usage: "\
-Usage: toolkit updates [--days N]
-  --days N   time range for the history and events (default 30, 1 to 365)
-
-Prints when Windows Update last searched for and installed updates, the updates installed
-and the failures in the range (title, KB number, date, result, error code with its
-meaning), whether a restart is pending, the state of the Windows Update and Background
-Intelligent Transfer services, and the client's events 20, 25, 31 and 34 in the range.
-Finishes within 30 seconds.",
+    spec: &support_wire::catalog::UPDATES,
     run,
 };
 
@@ -885,5 +875,13 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&data.to_string()).is_ok());
         let script = gathered.script.as_ref().expect("the update history reads");
         assert!(script.history.total > 0 || script.history.entries.is_empty());
+        // The update client writes a folder named for an unexpanded variable under the
+        // current directory when the child lacks the variable.
+        for name in ["%ProgramData%", "%SystemDrive%"] {
+            assert!(
+                !std::path::Path::new(name).exists(),
+                "{name} was made in the current directory"
+            );
+        }
     }
 }

@@ -1,0 +1,18 @@
+{
+  "body": {
+    "answers": [
+      {
+        "exec_id": "22222222222222222222222222222222",
+        "reason": "click older than 10 s",
+        "state": "expired"
+      }
+    ],
+    "session_id": "11111111111111111111111111111111",
+    "type": "exec_state"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

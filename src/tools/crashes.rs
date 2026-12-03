@@ -22,14 +22,7 @@ mod dump;
 use dump::{Drivers, Dump};
 
 pub const TOOL: Tool = Tool {
-    name: "crashes",
-    summary: "blue screens: stop codes and drivers from crash dumps and event 1001",
-    usage: "\
-Usage: toolkit crashes [--days N]
-  --days N   time range in days, 1 to 365 (default 90)
-Reads System events 1001 (stop recorded at the next start) and Kernel-Power 41
-(unclean restart), and the headers of dump files in the Windows folder: Minidump,
-MEMORY.DMP and LiveKernelReports. Dump folders usually need administrator rights.",
+    spec: &support_wire::catalog::CRASHES,
     run,
 };
 
@@ -990,6 +983,10 @@ pub(crate) fn describe_events(events: &EventReading, days: u64, lines: &mut Vec<
             )),
             (None, Some(Limit::Time)) => lines.push(format!(
                 "Event log {}: {} events read before the time limit; older ones were not.",
+                read.log, read.events
+            )),
+            (None, Some(Limit::Cancelled)) => lines.push(format!(
+                "Event log {}: {} events read before cancellation.",
                 read.log, read.events
             )),
             (None, None) => {}

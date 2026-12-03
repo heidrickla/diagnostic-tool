@@ -1,6 +1,14 @@
 use super::*;
 use std::path::PathBuf;
 
+#[test]
+fn successful_cycle_with_zero_reported_bytes_uses_the_initialized_status() {
+    assert_eq!(cycle_status(&[3, 0, 0, 0, 0, 0, 0, 0]), Ok(0));
+    assert_eq!(cycle_status(&[3, 0, 0, 0, 5, 0, 0, 0]), Ok(5));
+    assert_eq!(cycle_status(&[3, 0, 0]), Err(ERROR_INVALID_DATA));
+    assert!(body("pub(crate) fn cycle_usb_port(", "").contains("ioctl_all(hub,"));
+}
+
 /// handles.rs without its tests.
 fn code() -> &'static str {
     let all = include_str!("../handles.rs");

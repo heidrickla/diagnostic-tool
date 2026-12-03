@@ -66,7 +66,14 @@ struct Site {
 /// Reads `site.toml` when present and writes `$OUT_DIR/site.rs`; a bad file fails the build.
 fn write_site() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets it"));
-    let path = manifest.join("site.toml");
+    let mut path = manifest.join("site.toml");
+    // An e2e build may name another site file; a release build refuses the feature.
+    println!("cargo:rerun-if-env-changed=DT_E2E_SITE");
+    if env::var_os("CARGO_FEATURE_E2E").is_some() {
+        if let Some(other) = env::var_os("DT_E2E_SITE") {
+            path = PathBuf::from(other);
+        }
+    }
     // Cargo reruns a script every build for a watched file that is missing, so only an
     // existing site.toml is watched; after adding one to a built tree, touch build.rs.
     if path.exists() {

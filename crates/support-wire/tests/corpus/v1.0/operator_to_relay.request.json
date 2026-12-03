@@ -1,0 +1,34 @@
+{
+  "body": {
+    "op": "save_script",
+    "request_id": 9,
+    "script": {
+      "body": "ipconfig /flushdns",
+      "description": "Clears the DNS cache",
+      "id": "66666666666666666666666666666666",
+      "name": "Flush DNS",
+      "parameters": [
+        {
+          "default": "0",
+          "kind": "choice",
+          "name": "Verbose",
+          "options": [
+            "0",
+            "1"
+          ]
+        },
+        {
+          "kind": "secret",
+          "name": "Password"
+        }
+      ],
+      "version": 3
+    },
+    "type": "request"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "body": {
+    "epoch": 2,
+    "offset": 4096,
+    "type": "console_written"
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

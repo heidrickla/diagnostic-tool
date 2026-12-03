@@ -1328,7 +1328,7 @@ pub(crate) mod tests {
     /// its EXIF thumbnail and `preview_N.jpg` as its Multi-Picture preview, written to
     /// D:\\diagtool-qa\\salvage\\camera. Needs those files.
     #[test]
-    #[ignore]
+    #[ignore = "needs the JPEG fixtures under D:\\diagtool-qa\\salvage\\photos"]
     fn make_camera_jpegs() {
         let base = std::path::Path::new(r"D:\diagtool-qa\salvage");
         let out = base.join("camera");

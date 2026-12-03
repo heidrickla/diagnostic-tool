@@ -3,7 +3,7 @@
 //! sign-in window built on `webview2`, or in a "BitLocker Recovery Key <ID>.TXT" file that
 //! Windows saved to a drive.
 //!
-//! A recovery key is a secret (recovery rule 7). It is held in a `SecretKey`, which zeroes
+//! A recovery key is a secret (recovery rule 7). It is held in a `RecoveryKey`, which zeroes
 //! itself when dropped and never prints its digits. Page text and file text are zeroed once
 //! they have been searched, and are never logged or stored.
 use std::fmt;
@@ -13,10 +13,9 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use support_wire::key::{find_separated_keys, RecoveryKey};
 
 pub mod webview2;
-
-use crate::tools::crash_dumps::DumpExclusion;
 
 // ---------------------------------------------------------------- secrets in memory
 
@@ -29,62 +28,49 @@ pub fn scrub(bytes: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// `scrub` for numbers that held a key's groups.
-pub fn scrub_words(words: &mut [u32]) {
-    for word in words.iter_mut() {
-        // SAFETY: `word` is a valid, exclusive reference.
-        unsafe { std::ptr::write_volatile(word, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 /// Bytes that may hold a recovery key, as read from a key file: zeroed when dropped, the
 /// spare capacity included, on every path (a panic's too), and left out of dumps of this
 /// process while they live. Filled in place up to the capacity given, so they never move.
 pub struct SecretBytes {
     /// Declared first: taken back after the bytes are zeroed and before they are freed.
     _shield: Option<DumpShield>,
-    bytes: Vec<u8>,
+    bytes: Box<[u8]>,
+    filled: usize,
 }
 
 impl SecretBytes {
     /// Reads `reader` to its end, or to `limit` bytes (`Err` beyond), into a buffer sized
     /// to `limit` up front.
     pub fn read_to_end(reader: &mut impl std::io::Read, limit: usize) -> std::io::Result<Self> {
-        let bytes = vec![0u8; limit + 1];
-        let shield = DumpShield::over(bytes.as_ptr(), bytes.capacity());
+        let bytes = vec![0u8; limit + 1].into_boxed_slice();
+        let shield = DumpShield::over(bytes.as_ptr(), bytes.len());
         let mut own = Self {
             _shield: shield,
             bytes,
+            filled: 0,
         };
-        let mut filled = 0;
         loop {
-            if filled == own.bytes.len() {
+            if own.filled == own.bytes.len() {
                 return Err(std::io::Error::other("larger than a key file"));
             }
-            match reader.read(&mut own.bytes[filled..]) {
+            match reader.read(&mut own.bytes[own.filled..]) {
                 Ok(0) => break,
-                Ok(n) => filled += n,
+                Ok(n) => own.filled += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
-        // Within the capacity: nothing is moved, and Drop zeroes the whole capacity.
-        own.bytes.truncate(filled);
         Ok(own)
     }
 
     pub fn as_slice(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes[..self.filled]
     }
 }
 
 impl Drop for SecretBytes {
     fn drop(&mut self) {
-        let len = self.bytes.len();
-        self.bytes.resize(self.bytes.capacity(), 0);
         scrub(&mut self.bytes);
-        self.bytes.truncate(len);
     }
 }
 
@@ -127,42 +113,35 @@ impl Drop for DumpShield {
     }
 }
 
-/// A shield over a string's whole buffer, its spare capacity included.
-fn shield_string(text: &String) -> Option<DumpShield> {
-    DumpShield::over(text.as_ptr(), text.capacity())
-}
-
 /// Text that may hold a recovery key: zeroed when dropped, and left out of dumps of this
 /// process while it lives (`DumpShield`). Build it with enough capacity up front
 /// (`with_capacity`) so a growing buffer leaves no copy behind.
 pub struct ScrubbedText {
     /// Declared first: it is taken back after the text is zeroed and before it is freed.
     shield: Option<DumpShield>,
-    text: String,
+    text: Box<[u8]>,
+    len: usize,
 }
 
 impl ScrubbedText {
     pub fn with_capacity(capacity: usize) -> Self {
-        let text = String::with_capacity(capacity);
+        let text = vec![0; capacity].into_boxed_slice();
         Self {
-            shield: shield_string(&text),
+            shield: DumpShield::over(text.as_ptr(), text.len()),
             text,
+            len: 0,
         }
     }
 
-    /// Adds a character; the caller reserved the room. Should the buffer move anyway, the
-    /// shield moves with it.
+    /// Adds a character within the capacity reserved by the decoder.
     pub fn push(&mut self, c: char) {
-        let (start, capacity) = (self.text.as_ptr(), self.text.capacity());
-        self.text.push(c);
-        if self.text.as_ptr() != start || self.text.capacity() != capacity {
-            self.shield = None;
-            self.shield = shield_string(&self.text);
-        }
+        let end = self.len + c.len_utf8();
+        c.encode_utf8(&mut self.text[self.len..end]);
+        self.len = end;
     }
 
     pub fn as_str(&self) -> &str {
-        &self.text
+        std::str::from_utf8(&self.text[..self.len]).expect("text is written as UTF-8")
     }
 
     /// Whether Windows took the request to leave this text out of dumps.
@@ -173,155 +152,26 @@ impl ScrubbedText {
 
 impl Drop for ScrubbedText {
     fn drop(&mut self) {
-        // SAFETY: the bytes are zeroed and the string is never read again; zeros are UTF-8.
-        let bytes = unsafe { self.text.as_mut_vec() };
-        let len = bytes.len();
-        // The spare capacity can hold an earlier, longer text; zero all of it.
-        bytes.resize(bytes.capacity(), 0);
-        scrub(bytes);
-        bytes.truncate(len);
-    }
-}
-
-/// Characters in a recovery key as written: eight groups of six digits joined by hyphens.
-const KEY_LEN: usize = 55;
-
-/// A BitLocker recovery key (a 48-digit recovery password). It zeroes itself when dropped,
-/// cannot be copied by accident (no Clone), and its Debug text hides the digits.
-/// The digits live in their own heap block, written in place, so the block stays where it
-/// is while the key moves and is left out of dumps of this process (`DumpShield`).
-pub struct SecretKey {
-    /// Declared first: it is taken back after the digits are zeroed and before they are
-    /// freed.
-    shield: Option<DumpShield>,
-    text: Box<[u8; KEY_LEN]>,
-    /// This program stays out of crash dumps while the key lives, wherever it is kept: in
-    /// a search or sign-in result, or held by a caller after the lookup returned.
-    dumps: Option<DumpExclusion>,
-}
-
-impl SecretKey {
-    fn from_groups(groups: &[u32; 8]) -> Self {
-        let mut text = Box::new([b'-'; KEY_LEN]);
-        let shield = DumpShield::over(text.as_ptr(), KEY_LEN);
-        for (index, group) in groups.iter().enumerate() {
-            let mut value = *group;
-            let start = index * 7;
-            for place in (0..6).rev() {
-                text[start + place] = b'0' + (value % 10) as u8;
-                value /= 10;
-            }
-            // SAFETY: `value` is a valid local; the volatile write is kept.
-            unsafe { std::ptr::write_volatile(&mut value, 0) };
-        }
-        Self {
-            shield,
-            text,
-            dumps: crate::tools::crash_dumps::exclusion_share(),
-        }
-    }
-
-    /// The share of the exclusion from crash dumps this key holds.
-    pub fn exclusion(&self) -> Option<&DumpExclusion> {
-        self.dumps.as_ref()
-    }
-
-    /// Whether Windows took the request to leave the digits out of dumps.
-    pub fn shielded(&self) -> bool {
-        self.shield.is_some()
-    }
-
-    /// The key as Windows wants it typed: "123456-123456-...". Pass it straight to the unlock
-    /// call; do not keep a copy.
-    pub fn as_str(&self) -> &str {
-        // The text is only ever ASCII digits and hyphens.
-        std::str::from_utf8(&self.text[..]).unwrap_or("")
-    }
-
-    /// Whether two keys have the same digits.
-    pub fn same_as(&self, other: &SecretKey) -> bool {
-        self.text == other.text
-    }
-}
-
-impl Drop for SecretKey {
-    fn drop(&mut self) {
-        scrub(&mut self.text[..]);
-    }
-}
-
-impl fmt::Debug for SecretKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("SecretKey(48 digits, hidden)")
+        scrub(&mut self.text);
     }
 }
 
 // ---------------------------------------------------------------- keys and key IDs in text
 
-/// A recovery key group is a multiple of 11 below 65536 * 11 (each group carries 16 bits).
-fn valid_group(value: u32) -> bool {
-    value.is_multiple_of(11) && value / 11 <= 0xFFFF
-}
-
-/// Length of the separator at `i` between key groups: a hyphen (or a typographic hyphen,
-/// dash or minus a page may use), a space or a no-break space.
-fn separator_len(b: &[u8], i: usize) -> Option<usize> {
-    match b.get(i)? {
-        b'-' | b' ' => Some(1),
-        0xC2 if b.get(i + 1) == Some(&0xA0) => Some(2),
-        0xE2 => match (b.get(i + 1), b.get(i + 2)) {
-            (Some(0x80), Some(0x90..=0x93)) | (Some(0x88), Some(0x92)) => Some(3),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Every recovery key in `text`, with where it starts, in order. A run of digit groups that
-/// is not exactly eight groups of six, or with a group that is not a valid key group, is
-/// skipped whole, so no key is ever read out of the middle of a longer number.
-fn find_keys(text: &str) -> Vec<(usize, SecretKey)> {
-    let b = text.as_bytes();
-    let mut found = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if !b[i].is_ascii_digit() || (i > 0 && b[i - 1].is_ascii_digit()) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut groups = [0u32; 8];
-        let mut count = 0usize;
-        let mut well_formed = true;
-        // One run: digits, then (separator, digits) while a digit follows the separator.
-        loop {
-            let digits_start = i;
-            let mut value = 0u32;
-            while i < b.len() && b[i].is_ascii_digit() {
-                value = value
-                    .saturating_mul(10)
-                    .saturating_add(u32::from(b[i] - b'0'));
-                i += 1;
-            }
-            if i - digits_start != 6 || count == 8 {
-                well_formed = false;
-            } else {
-                groups[count] = value;
-            }
-            // SAFETY: `value` is a valid local; the volatile write is kept.
-            unsafe { std::ptr::write_volatile(&mut value, 0) };
-            count += 1;
-            match separator_len(b, i) {
-                Some(len) if b.get(i + len).is_some_and(u8::is_ascii_digit) => i += len,
-                _ => break,
-            }
-        }
-        if well_formed && count == 8 && groups.iter().all(|g| valid_group(*g)) {
-            found.push((start, SecretKey::from_groups(&groups)));
-        }
-        scrub_words(&mut groups);
-    }
-    found
+fn find_keys(text: &str) -> Vec<(usize, RecoveryKey)> {
+    find_separated_keys(text)
+        .filter_map(|range| {
+            let start = range.start;
+            let key = RecoveryKey::parse_with_guard(&text[range], |digits| {
+                Some((
+                    DumpShield::over(digits.as_ptr(), digits.len()),
+                    crate::tools::crash_dumps::exclusion_share(),
+                ))
+            })
+            .ok()?;
+            Some((start, key))
+        })
+        .collect()
 }
 
 /// A key ID: the first eight hex digits, and the whole GUID when the text gives it.
@@ -462,7 +312,7 @@ fn find_key_ids(text: &str) -> Vec<(usize, KeyId)> {
 #[derive(Debug)]
 pub enum PageRead {
     /// The key listed under one of the IDs asked for.
-    Found(SecretKey),
+    Found(RecoveryKey),
     /// The page lists recovery keys, but none under the IDs asked for.
     NotListed { keys: usize },
     /// No recovery key was recognised, or the page could not be read with certainty (two
@@ -472,7 +322,7 @@ pub enum PageRead {
 
 enum Item {
     Id(KeyId),
-    Key(SecretKey),
+    Key(RecoveryKey),
 }
 
 /// Finds the recovery key listed under one of `key_ids` in a page's visible text.
@@ -819,7 +669,7 @@ pub struct SignInResult {
     /// could not be removed this time either, with why.
     pub old_folders_left: Vec<(PathBuf, String)>,
     #[serde(skip)]
-    pub key: Option<SecretKey>,
+    pub key: Option<RecoveryKey>,
 }
 
 impl SignInResult {
@@ -863,7 +713,7 @@ pub struct SignIn {
     on_key_page: Option<Instant>,
     last: Option<LastRead>,
     told: bool,
-    key: Option<SecretKey>,
+    key: Option<RecoveryKey>,
     opened: Vec<String>,
     refused: Vec<String>,
     events: Vec<SignInEvent>,
@@ -1204,7 +1054,7 @@ pub struct SavedKey {
     pub path: PathBuf,
     /// The key ID from the file's name, upper case.
     pub key_id: String,
-    pub key: SecretKey,
+    pub key: RecoveryKey,
 }
 
 impl fmt::Debug for SavedKey {
@@ -1273,7 +1123,7 @@ fn decode_key_file(bytes: &[u8]) -> ScrubbedText {
 
 /// The key in one key file's contents, for the ID its name gives. The file states the ID
 /// too ("Identifier:"); a file whose stated ID differs from its name is not trusted.
-pub fn read_key_file(bytes: &[u8], id: &KeyId) -> Option<SecretKey> {
+pub fn read_key_file(bytes: &[u8], id: &KeyId) -> Option<RecoveryKey> {
     let text = decode_key_file(bytes);
     let stated = find_key_ids(text.as_str());
     if stated.iter().any(|(_, found)| !found.matches(id)) {
@@ -1625,7 +1475,7 @@ pub fn search_key_files(
     let wanted = Arc::new(options.check()?);
     // A key file read lands in this process: kept out of crash dumps while this runs, while
     // each search thread runs (it may outlive this past the time limit), and while each key
-    // found lives (`SecretKey` holds a share).
+    // found lives (`RecoveryKey` holds a share).
     let dumps = crate::tools::crash_dumps::keep_out_of_dumps()?;
     let drives = if options.search_drives {
         local_drive_roots()

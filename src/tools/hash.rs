@@ -13,17 +13,7 @@ use crate::clock;
 use crate::events::{local_names, redact};
 
 pub const TOOL: Tool = Tool {
-    name: "hash",
-    summary: "SHA-256 or SHA-1 of one file, its times and its Authenticode signature",
-    usage: "\
-Usage: toolkit hash --path PATH [--algorithm NAME]
-  --path PATH         the file to read
-  --algorithm NAME    sha256 (default) or sha1
-
-Prints the file's hash, size, created, modified and accessed times, and whether it is
-signed (embedded signature or Windows catalog), by whom, and whether the signature is
-valid or why not. Refuses files over 4 GiB and stops hashing after 20 seconds. The
-user's folder name in the path is left out of the output.",
+    spec: &support_wire::catalog::HASH,
     run,
 };
 

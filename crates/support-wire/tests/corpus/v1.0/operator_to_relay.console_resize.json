@@ -1,0 +1,13 @@
+{
+  "body": {
+    "cols": 160,
+    "rows": 48,
+    "session_id": "11111111111111111111111111111111",
+    "type": "console_resize"
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

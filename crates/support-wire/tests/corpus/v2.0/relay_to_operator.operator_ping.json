@@ -1,0 +1,11 @@
+{
+  "body": {
+    "at_ms": 1794000000000,
+    "type": "operator_ping"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

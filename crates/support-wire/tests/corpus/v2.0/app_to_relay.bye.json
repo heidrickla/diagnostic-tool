@@ -1,0 +1,11 @@
+{
+  "body": {
+    "reason": "friend_closed",
+    "type": "bye"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

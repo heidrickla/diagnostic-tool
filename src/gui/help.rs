@@ -121,7 +121,7 @@ const TOPICS: &[(&str, Topic)] = &[
             about: "Copies a failing drive into an image file on another drive, with a map beside it, so files are recovered from the image and the drive is read as little as possible. Stop keeps the map, and Start again resumes from it, here or with GNU ddrescue.",
             steps: &[
                 "Choose where to save: a folder on a different, healthy drive with at least the failing drive's size free.",
-                "Set the table: retry passes, Photos first, Fill the gaps' passes and rest, and the heat and error pauses. Click a value to change it; they are fixed while a run goes.",
+                "Set the table: retry passes, Photos first, Fill the gaps' passes and rest, the heat and error pauses, and USB port cycling. Click a value to change it; they are fixed while a run goes.",
                 "Start. The first pass copies the easy areas and skips anything slow; Trim, Scrape and Retry return to the skipped areas a little at a time. The steps at the top right show where it is.",
                 "When it says Done, start Fill the gaps for what is still purple. It reads purple first, splitting the longest run from its middle, and leaves red while purple remains.",
                 "Click a square of the map to inspect it; from there Read this block or Continue scan from here points Fill the gaps at it.",
@@ -130,7 +130,7 @@ const TOPICS: &[(&str, Topic)] = &[
             ],
             watch: &[
                 "Heat: at the heat pause's temperature (38 C unless changed) the rescue pauses itself and carries on at the resume temperature; Resume now carries on at once. A drive that will not cool needs air or a rest.",
-                "Drops: the drive leaves USB and the rescue waits with the map saved. Unplug it and plug it back in; it carries on, under a new disk number if Windows gives it one.",
+                "Drops: after saving the map, the rescue cycles a verified, exclusive USB port when the setting is on. A port cycle resets and reconnects the device; most hubs keep power on. If the cycle is refused or the same drive does not return within 60 seconds, replug it. The run continues only when its own serial matches.",
                 "Reallocated climbing fast while little is recovered: the drive is wearing faster than it gives data back. The error pause stops the run at its limit in 30 minutes; Resume carries on.",
                 "Clicking, or a drive that no longer spins up: stop and set the drive aside.",
             ],

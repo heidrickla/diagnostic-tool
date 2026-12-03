@@ -1,0 +1,21 @@
+{
+  "body": {
+    "answers": [
+      {
+        "exec_id": "22222222222222222222222222222222",
+        "state": "running"
+      },
+      {
+        "exec_id": "24242424242424242424242424242424",
+        "reason": "stale view",
+        "state": "refused"
+      }
+    ],
+    "type": "exec_state"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

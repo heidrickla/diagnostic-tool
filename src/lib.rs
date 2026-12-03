@@ -1,16 +1,25 @@
 #![cfg(windows)]
+#[cfg(all(feature = "e2e", not(debug_assertions)))]
+compile_error!("the e2e feature adds test-only trust and addresses and builds in debug only");
+pub mod action_journal;
 pub mod budget;
 pub mod change_record;
 pub mod checks;
 pub mod clock;
+#[cfg(windows)]
+pub mod console;
 pub mod event_list;
 pub mod events;
 pub mod expanded_probes;
 pub mod handles;
 pub mod inventory_view;
+#[cfg(windows)]
+mod keep_awake;
 pub mod live;
 pub mod operator_tools;
 mod pdf_writer;
+#[cfg(windows)]
+pub mod pipe_security;
 pub mod protocol;
 pub mod recovery;
 pub mod remote_policy;

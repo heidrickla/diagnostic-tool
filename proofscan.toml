@@ -1,0 +1,3 @@
+# Unknowns are reported without failing the gate.
+[report]
+unknown_fails = false

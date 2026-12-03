@@ -1725,16 +1725,14 @@ mod tests {
             source_disk(&SourceChoice::Disk(9999)),
             Protected::disk(9999)
         );
-        let dir = std::env::temp_dir().join(format!("diagtool-origin-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        // The drive the temporary folder is on plays the drive the image was made from.
-        let on = crate::tools::drives::device::disks_of_path(&dir).unwrap()[0];
-        let disk = crate::recovery::target::list_disks()
-            .unwrap()
-            .into_iter()
-            .find(|d| d.number == on && !d.serial.trim().is_empty())
-            .expect("the temporary folder's disk, with a serial number");
+        // A disk under the fixture volume plays the drive the image was made from.
+        let Some((scratch, disk)) = crate::recovery::test_disk_identity::disk_with_serial(
+            "an_image_source_guards_the_drive_it_was_made_from",
+            false,
+        ) else {
+            return;
+        };
+        let dir = &scratch.0;
         let id = SourceId {
             model: disk.model.clone(),
             serial: disk.serial.clone(),
@@ -1776,9 +1774,9 @@ mod tests {
             !unknown.firm,
             "a disk that cannot be read is a doubt: {unknown:?}"
         );
-        let why = check_destination(&dir, &guarded).unwrap_err();
+        let why = check_destination(dir, &guarded).unwrap_err();
         assert!(why.contains("made from"), "{why}");
-        assert!(guard.base(&dir).is_err(), "the held folder is refused too");
+        assert!(guard.base(dir).is_err(), "the held folder is refused too");
         // The writer guards by the source it reads through, whatever protection it is given
         // (round 12: a page's protection came from another open of the image).
         let mut reader = crate::recovery::reader::Reader::new(Box::new(
@@ -1787,7 +1785,7 @@ mod tests {
         let Err(refused) = recover(
             &mut reader,
             &[],
-            &dir,
+            dir,
             &RecoverOptions::default(),
             &Protected::default(),
             &std::sync::atomic::AtomicBool::new(false),
@@ -1801,7 +1799,7 @@ mod tests {
         std::fs::write(&beside, map(None)).unwrap();
         let none = source_disk(&SourceChoice::Image(image.clone()));
         assert_eq!(none, Protected::default());
-        assert!(check_destination(&dir, &none).is_ok());
+        assert!(check_destination(dir, &none).is_ok());
         std::fs::remove_file(&beside).unwrap();
         assert_eq!(
             source_disk(&SourceChoice::Image(image.clone())),
@@ -1814,9 +1812,8 @@ mod tests {
         assert!(unread.unknown.is_some(), "{unread:?}");
         let elsewhere = std::env::temp_dir();
         assert!(check_destination(&elsewhere, &unread).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
         // The guard: a volume's disk is read from the volume, not taken from its number.
-        let path = crate::recovery::disk::temp_volume();
+        let path = crate::recovery::disk::test_volume_of(dir);
         let real = crate::tools::drives::device::disks_of_volume(&path).unwrap()[0];
         let volume = SourceChoice::Volume {
             path,

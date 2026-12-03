@@ -8,21 +8,29 @@
 //!   turns on application dumps, after saving every value it changes.
 //! - [`put_back`] restores exactly what [`set_up`] found, after a restart of the app too.
 //!
-//! Every guard lives here: the window only builds options and shows events and results.
+//! Sealed recovery keys require a system dump type that omits user-mode memory and a
+//! CrashControl stamp more than 120 seconds before the boot-written HARDWARE\DESCRIPTION stamp.
+//! The clock budget S is the total absolute logged clock steps since boot plus absolute drift
+//! against uptime. Between boot and a write, clock error changes by steps and rate-limited
+//! slewing. The log bounds the steps and drift captures net slew.
+//! Within the clock model, a post-boot write can appear at most S early, so S at most 120
+//! seconds makes the strict 120-second margin sufficient. Slew below the step log's resolution
+//! is an accepted residual.
+//! The window builds options and shows events and results.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
 mod hold;
-mod machine;
+pub(crate) mod machine;
 mod places;
 mod readiness;
 mod setup;
 mod windows;
 
 #[cfg(test)]
-mod fake;
+pub(crate) mod fake;
 
 pub use machine::{Hive, RawValue};
 pub(crate) use windows::{process_identity, process_running};
@@ -497,6 +505,160 @@ pub fn unrecorded() -> Vec<String> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     )
+}
+
+pub(crate) fn system_dump_machine() -> impl machine::Machine {
+    #[cfg(not(test))]
+    return windows::Windows;
+    #[cfg(test)]
+    fake::Fake::windows_default()
+}
+
+/// Verifies the system dump type in effect before a sealed recovery key is opened.
+pub(crate) fn check_system_dump(machine: &impl machine::Machine) -> Result<u32, String> {
+    use machine::CRASH_CONTROL;
+
+    const SETTING: &str = "CrashDumpEnabled";
+    const CHANGE: &str =
+        "set it to none (0), kernel (2), small (3), or automatic (7) and restart the PC";
+    let mut reader = readiness::Reader {
+        m: machine,
+        settings: Vec::new(),
+        stop: None,
+    };
+    let value = reader
+        .get(CRASH_CONTROL, SETTING)
+        .map_err(|why| format!("{SETTING} could not be read ({why}), so restore read access and check the system crash dump type."))?
+        .ok_or_else(|| format!("{SETTING} is missing, so {CHANGE}."))?;
+    let value = value
+        .as_dword()
+        .ok_or_else(|| format!("{SETTING} must be a REG_DWORD, so {CHANGE}."))?;
+    match value {
+        0 | 2 | 3 | 7 => (),
+        1 => {
+            return Err(format!(
+                "{SETTING} allows a complete or active memory dump, so {CHANGE}."
+            ));
+        }
+        other => return Err(format!("{SETTING} is {other}, so {CHANGE}.")),
+    }
+
+    // The value is applied at restart. A write to any CrashControl setting may hide
+    // the value that was applied, so require the whole key to predate the boot.
+    let written = machine
+        .key_stamp(CRASH_CONTROL.hive, CRASH_CONTROL.path)
+        .map_err(|why| format!("The CrashControl last-write time could not be read ({why}), so restore read access before opening a sealed recovery key."))?
+        .ok_or("The CrashControl key is missing, so restore the crash dump settings and restart the PC.")?;
+    if written == 0 {
+        return Err("The CrashControl last-write time is zero, so restart the PC before opening a sealed recovery key.".into());
+    }
+    let started = boot_stamp(machine)?;
+    clock_consistency(machine, started)?;
+    let cutoff = started.checked_sub(CLOCK_BUDGET).ok_or(CLOCK_CHANGED)?;
+    if written >= cutoff {
+        return Err("A crash dump setting under CrashControl changed since Windows last started, so restart the PC before opening a sealed recovery key.".into());
+    }
+    Ok(value)
+}
+
+const TICKS_PER_MS: u64 = 10_000;
+const CLOCK_BUDGET: u64 = 120_000 * TICKS_PER_MS;
+const CLOCK_CHANGED: &str =
+    "the PC's clock changed since Windows started, so restart the PC before opening a sealed recovery key";
+
+fn boot_stamp(machine: &impl machine::Machine) -> Result<u64, String> {
+    use machine::BOOT_DESCRIPTION;
+
+    machine
+        .key_stamp(BOOT_DESCRIPTION.hive, BOOT_DESCRIPTION.path)
+        .and_then(|stamp| {
+            stamp.filter(|&stamp| stamp != 0)
+                .ok_or_else(|| "HARDWARE\\DESCRIPTION is missing or has a zero last-write time".into())
+        })
+        .map_err(|why| format!("The Windows start time could not be read ({why}), so restart the PC before opening a sealed recovery key."))
+}
+
+fn clock_consistency(
+    machine: &impl machine::Machine,
+    boot: u64,
+) -> Result<(i128, u64), &'static str> {
+    let (now, uptime_ms) = machine.clock_sample().map_err(|_| CLOCK_CHANGED)?;
+    if now == 0 {
+        return Err(CLOCK_CHANGED);
+    }
+    let uptime = uptime_ms.checked_mul(TICKS_PER_MS).ok_or(CLOCK_CHANGED)?;
+    let drift = i128::from(now)
+        .checked_sub(i128::from(boot))
+        .and_then(|elapsed| elapsed.checked_sub(i128::from(uptime)))
+        .ok_or(CLOCK_CHANGED)?;
+    let steps = machine.clock_step_total(boot).map_err(|_| CLOCK_CHANGED)?;
+    let total = u64::try_from(drift.unsigned_abs())
+        .ok()
+        .and_then(|magnitude| magnitude.checked_add(steps))
+        .ok_or(CLOCK_CHANGED)?;
+    if total > CLOCK_BUDGET {
+        return Err(CLOCK_CHANGED);
+    }
+    Ok((drift, steps))
+}
+
+#[cfg(test)]
+#[test]
+fn boot_stamp_stays_fixed_when_the_wall_clock_moves() {
+    let mut machine = fake::Fake::windows_default();
+    machine.now_stamp += 600_000 * TICKS_PER_MS;
+    assert_eq!(
+        boot_stamp(&machine).ok(),
+        machine.boot_stamp,
+        "the volatile boot stamp moved with the wall clock"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn boot_stamp_requires_nonzero_registry_evidence() {
+    let machine = fake::Fake {
+        boot_stamp: Some(0),
+        ..fake::Fake::windows_default()
+    };
+    assert!(
+        boot_stamp(&machine).is_err(),
+        "a zero registry stamp was accepted as boot evidence"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn clock_sample_requires_nonzero_wall_time() {
+    let machine = fake::Fake {
+        boot_stamp: Some(1),
+        now_stamp: 0,
+        uptime_ms: 0,
+        ..fake::Fake::windows_default()
+    };
+    assert!(
+        clock_consistency(&machine, 1).is_err(),
+        "a zero wall clock sample was accepted"
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Reports the real PC's crash dump settings on request"]
+fn live_system_dump_check() {
+    match check_system_dump(&windows::Windows) {
+        Ok(value) => {
+            let boot = boot_stamp(&windows::Windows).unwrap();
+            let (drift, steps) = clock_consistency(&windows::Windows, boot).unwrap();
+            println!("System crash dump check passed (CrashDumpEnabled={value}).");
+            println!(
+                "Clock drift: {:.7} s. Total logged clock steps since boot: {:.7} s.",
+                drift as f64 / 10_000_000.0,
+                steps as f64 / 10_000_000.0
+            );
+        }
+        Err(why) => panic!("System crash dump check refused: {why}"),
+    }
 }
 
 /// Keeps this program out of dumps before a recovery key enters it. A dump of a program

@@ -16,6 +16,10 @@ use diagnostics::recovery::headless;
 use diagnostics::recovery::output::{self, Item, Layout, RecoverOptions};
 use diagnostics::recovery::reader;
 use diagnostics::recovery::{BlockSource, ImageFile, MemDisk, ReadError};
+use diagnostics::tools::drives::device::disks_of_path;
+
+#[path = "support/recovery_disks.rs"]
+mod test_disks;
 
 /// Every reader here owns the image it reads.
 type Reader = reader::Reader<'static>;
@@ -492,7 +496,7 @@ fn a_runlist_pointing_past_the_volume_never_reads_outside_it() {
 #[test]
 fn a_destination_on_the_source_disk_is_refused_before_anything_is_written() {
     let temp = Temp::new("refuse");
-    let disks = diagnostics::tools::drives::device::disks_of_path(&temp.0).unwrap();
+    let disks = disks_of_path(&temp.0).unwrap();
     let mut reader = open("fat16.img");
     let (_, listing) = scan_at(&mut reader, 0);
     let items: Vec<Item> = listing.files.iter().map(Item::from_found).collect();
@@ -524,25 +528,17 @@ fn junction(link: &Path, target: &Path) {
     assert!(made.status.success(), "mklink /J failed: {made:?}");
 }
 
-/// A destination on a disk other than the temporary folder's, which stands in for the source.
-fn other_disk_folder(tag: &str) -> (Temp, Temp, u32) {
-    use diagnostics::tools::drives::device::disks_of_path;
-    let source_side = Temp::new(tag);
-    let elsewhere = Temp::new_in(Path::new(env!("CARGO_TARGET_TMPDIR")), tag);
-    let source_disk = disks_of_path(&source_side.0).unwrap()[0];
-    let disks = disks_of_path(&elsewhere.0).unwrap();
-    assert!(
-        !disks.contains(&source_disk),
-        "the temporary folder and the target folder share disk {source_disk}; this test needs two disks"
-    );
-    (elsewhere, source_side, source_disk)
-}
-
 /// The guard: a junction inside the destination that leads to the source disk is refused
 /// through the handle of what would be written, and nothing reaches the source.
 #[test]
 fn a_junction_inside_the_destination_never_carries_files_to_the_source() {
-    let (dest, source_side, source_disk) = other_disk_folder("junction");
+    let Some((source, destination, source_disk)) = test_disks::other_disk(
+        "a_junction_inside_the_destination_never_carries_files_to_the_source",
+    ) else {
+        return;
+    };
+    let dest = Temp::new_in(&destination.0, "junction");
+    let source_side = Temp::new_in(&source.0, "junction");
     junction(&dest.0.join("Documents"), &source_side.0);
     let mut reader = open("fat16.img");
     let (_, listing) = scan_at(&mut reader, 0);
@@ -1142,7 +1138,7 @@ fn a_carved_file_over_an_unread_area_of_an_image_is_damaged() {
 /// with sectors in DSC_0002.jpg zeroed and its map marking them bad. Needs those files; see
 /// the salvage report for how they were made.
 #[test]
-#[ignore]
+#[ignore = "needs the NTFS salvage VHD and map under D:\\diagtool-qa\\salvage"]
 fn live_salvage_from_a_vhd_rescue_image() {
     use diagnostics::recovery::thumbcache;
     let base = Path::new(r"D:\diagtool-qa\salvage");

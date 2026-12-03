@@ -1,0 +1,22 @@
+{
+  "body": {
+    "cursors": {
+      "console_offset": 1048576,
+      "journal_index": 40,
+      "monitor_ms": 1793999999000
+    },
+    "limits": {
+      "grace_seconds": 600,
+      "session_seconds": 28800,
+      "warning_seconds": 300
+    },
+    "resume": "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a",
+    "session_id": "11111111111111111111111111111111",
+    "type": "welcome"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

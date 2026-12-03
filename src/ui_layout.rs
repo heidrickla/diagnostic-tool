@@ -62,12 +62,23 @@ pub struct MainLayout {
     pub card: Rect,
     pub rows: Vec<Rect>,
     pub message: Rect,
+    pub indicators: Rect,
     pub buttons_y: i32,
     pub footer: Rect,
 }
 
 /// The status window: header, progress, the check list card, a message, buttons and footer.
 pub fn main_layout(dpi: u32, rows: usize, message_lines: i32) -> MainLayout {
+    main_layout_with_status(dpi, rows, message_lines, 1, 0)
+}
+
+pub fn main_layout_with_status(
+    dpi: u32,
+    rows: usize,
+    message_lines: i32,
+    subtitle_lines: i32,
+    indicator_lines: i32,
+) -> MainLayout {
     use grid::*;
     let s = |v| scale(dpi, v);
     let client_w = s(MAIN_WIDTH);
@@ -86,9 +97,9 @@ pub fn main_layout(dpi: u32, rows: usize, message_lines: i32) -> MainLayout {
         x: inner_x,
         y,
         w: inner_w,
-        h: s(BODY_H),
+        h: s(BODY_H) * subtitle_lines.max(1),
     };
-    y += s(BODY_H) + s(20);
+    y = subtitle.bottom() + s(20);
     let progress_label = Rect {
         x: inner_x,
         y,
@@ -129,7 +140,14 @@ pub fn main_layout(dpi: u32, rows: usize, message_lines: i32) -> MainLayout {
         w: inner_w,
         h: message_h,
     };
-    y += message_h + s(16);
+    y += message_h;
+    let indicators = Rect {
+        x: inner_x,
+        y,
+        w: inner_w,
+        h: s(BODY_H) * indicator_lines,
+    };
+    y = indicators.bottom() + s(16);
     let buttons_y = y;
     y += s(BUTTON_H) + s(20);
     let footer = Rect {
@@ -151,6 +169,7 @@ pub fn main_layout(dpi: u32, rows: usize, message_lines: i32) -> MainLayout {
         card,
         rows,
         message,
+        indicators,
         buttons_y,
         footer,
     }

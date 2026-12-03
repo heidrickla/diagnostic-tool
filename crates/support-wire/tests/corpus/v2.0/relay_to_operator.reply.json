@@ -1,0 +1,13 @@
+{
+  "body": {
+    "outcome": "refused",
+    "reason": "the script changed since version 3",
+    "request_id": 9,
+    "type": "reply"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

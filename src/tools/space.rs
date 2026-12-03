@@ -23,17 +23,10 @@ use serde_json::{json, Value};
 use super::{Args, Output, Tool};
 use crate::events;
 
+mod path;
+
 pub const TOOL: Tool = Tool {
-    name: "space",
-    summary: "largest folders and cleanup candidates on a drive",
-    usage: "\
-Usage: toolkit space [options]
-  --drive LETTER    drive to look at (default the Windows drive)
-  --top N           folders to list (default 15, 1 to 50)
-  --depth N         folder levels to show (default 3, 1 to 6)
-  --seconds N       time limit for the walk (default 60, 5 to 300)
-Reads folder sizes only; nothing is deleted. Folders under a user profile are shown
-as [user] and only one level deep.",
+    spec: &support_wire::catalog::SPACE,
     run,
 };
 
@@ -175,6 +168,18 @@ fn wide_path(path: &Path, wildcard: bool) -> Vec<u16> {
 /// Calls `each` for every entry of a folder except `.` and `..`. Returns the Win32 error when
 /// the folder cannot be opened or its listing breaks off.
 pub(crate) fn list_dir(dir: &Path, mut each: impl FnMut(&WIN32_FIND_DATAW)) -> Result<(), u32> {
+    list_dir_while(dir, |data| {
+        each(data);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Returns false when the caller stops the listing before the end.
+pub(crate) fn list_dir_while(
+    dir: &Path,
+    mut each: impl FnMut(&WIN32_FIND_DATAW) -> bool,
+) -> Result<bool, u32> {
     let pattern = wide_path(dir, true);
     // SAFETY: WIN32_FIND_DATAW is plain data and is filled by the call.
     let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
@@ -193,11 +198,12 @@ pub(crate) fn list_dir(dir: &Path, mut each: impl FnMut(&WIN32_FIND_DATAW)) -> R
         // SAFETY: reads the calling thread's last error.
         return Err(unsafe { windows_sys::Win32::Foundation::GetLastError() });
     }
-    let mut result = Ok(());
+    let mut result = Ok(true);
     loop {
         let name = name_of(&data);
-        if name != [46] && name != [46, 46] {
-            each(&data);
+        if name != [46] && name != [46, 46] && !each(&data) {
+            result = Ok(false);
+            break;
         }
         // SAFETY: handle is a live search handle and data a valid out structure.
         if unsafe { FindNextFileW(handle, &mut data) } == 0 {
@@ -1004,6 +1010,15 @@ pub fn disk_space(drive: char) -> Result<(u64, u64), String> {
 
 fn run(args: &Args) -> Result<Output, String> {
     let started = Instant::now();
+    let top = args.number("--top", 15, 1, 50)? as usize;
+    let depth = args.number("--depth", 3, 1, 6)? as usize;
+    let seconds = args.number("--seconds", 60, 5, 300)?;
+    if let Some(folder) = args.value("--path") {
+        if args.value("--drive").is_some() {
+            return Err("Use either --path or --drive.".into());
+        }
+        return path::run(folder, top, depth, seconds);
+    }
     let windows = windows_dir();
     let drive = match args.value("--drive") {
         Some(text) => parse_drive(text)?,
@@ -1012,9 +1027,6 @@ fn run(args: &Args) -> Result<Output, String> {
             .and_then(|w| w.to_string_lossy().chars().next())
             .map_or('C', |c| c.to_ascii_uppercase()),
     };
-    let top = args.number("--top", 15, 1, 50)? as usize;
-    let depth = args.number("--depth", 3, 1, 6)? as usize;
-    let seconds = args.number("--seconds", 60, 5, 300)?;
     let (free, total) = disk_space(drive)?;
 
     let on_drive = |p: &Path| {

@@ -1,152 +1,156 @@
-//! The support-session worker. It starts only in a build made with `live_support` and the
-//! exact activation marker; ordinary builds run local checks only.
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+//! Start the friend link only in a locally activated build after Start.
+use std::sync::atomic::AtomicBool;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use diagnostics::remote_policy::RemotePolicy;
+use diagnostics::action_journal::ActionJournal;
+use diagnostics::session::EndReason;
 use diagnostics::site;
-use diagnostics::support_client::FriendClient;
+use diagnostics::support_client::{self, LocalSession, Stop, Streams};
+use support_wire::{limits, session::ByeReason};
+use tokio::sync::watch;
+use windows_sys::Win32::UI::WindowsAndMessaging::{ENDSESSION_CLOSEAPP, ENDSESSION_LOGOFF};
 
-/// True only with `live_support`, the activation marker and a support pair in `site.toml`.
+pub use support_client::Event as RemoteEvent;
+
 pub fn remote_enabled() -> bool {
     cfg!(feature = "live_support")
         && option_env!("FRIEND_SUPPORT_ACTIVATED") == Some("reviewed-activation")
         && site::SUPPORT.is_some()
-}
-
-pub enum RemoteEvent {
-    Started(String),
-    Paired,
-    Retrying,
-    Recovered,
-    Activity(String),
-    Ended(String),
+        && !diagnostics::live::forbidden()
 }
 
 pub struct RemoteLink {
     pub events: mpsc::Receiver<RemoteEvent>,
-    pub stop: Arc<AtomicBool>,
     pub pause: Arc<AtomicBool>,
-    pub cancel_current: Arc<AtomicBool>,
-    pub consent: Arc<AtomicBool>,
-    pub worker: Option<thread::JoinHandle<()>>,
+    pub journal: Arc<Mutex<ActionJournal>>,
+    pub streams: Arc<Mutex<Streams>>,
+    stop: watch::Sender<Option<Stop>>,
+    stopped: mpsc::Receiver<()>,
+    thread: thread::JoinHandle<()>,
 }
 
-pub fn spawn_remote() -> RemoteLink {
-    let (sender, events) = mpsc::channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let pause = Arc::new(AtomicBool::new(false));
-    let cancel_current = Arc::new(AtomicBool::new(false));
-    let consent = Arc::new(AtomicBool::new(true));
-    let worker_stop = stop.clone();
-    let worker_pause = pause.clone();
-    let worker_cancel = cancel_current.clone();
-    let worker_consent = consent.clone();
-    let worker = thread::spawn(move || {
-        let Some(support) = site::SUPPORT.as_ref() else {
-            let _ = sender.send(RemoteEvent::Ended("Support connection unavailable".into()));
-            return;
-        };
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(value) => value,
-            Err(_) => {
-                let _ = sender.send(RemoteEvent::Ended("Connection could not start".into()));
-                return;
+impl RemoteLink {
+    pub fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    pub fn end(&self, reason: &EndReason) {
+        self.stop.send_if_modified(|stop| {
+            if stop.is_some() {
+                return false;
             }
-        };
-        runtime.block_on(async move {
-            let (client, code) = match FriendClient::start(
-                support.endpoint,
-                support.operator_email,
-                worker_consent.clone(),
-                worker_cancel.clone(),
-                worker_stop.clone(),
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(_) => {
-                    let _ =
-                        sender.send(RemoteEvent::Ended("Support connection unavailable".into()));
-                    return;
-                }
-            };
-            let _ = sender.send(RemoteEvent::Started(code));
-            let mut paired = false;
-            let mut policy = RemotePolicy::new(Instant::now(), Duration::from_secs(300));
-            let mut ending = "Support session ended";
-            while !worker_stop.load(Ordering::SeqCst)
-                && worker_consent.load(Ordering::SeqCst)
-                && !policy.expired(Instant::now())
-            {
-                if worker_pause.load(Ordering::SeqCst) {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    continue;
-                }
-                worker_cancel.store(false, Ordering::SeqCst);
-                let cycle = match client.poll().await {
-                    Ok(status) => {
-                        if status.operator.as_deref() == Some(support.operator_email) && !paired {
-                            paired = true;
-                            let _ = sender.send(RemoteEvent::Paired);
-                        }
-                        if status.command.is_some() {
-                            // The client records command, arguments, duration and outcome.
-                            let result = client.execute_one().await;
-                            if let Ok(Some(executed)) = &result {
-                                let _ = sender.send(RemoteEvent::Activity(executed.line()));
-                            }
-                            result.map(|_| ())
-                        } else {
-                            Ok(())
-                        }
-                    }
-                    Err(error) => Err(error),
-                };
-                if worker_stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                if worker_pause.load(Ordering::SeqCst) {
-                    continue;
-                }
-                match cycle {
-                    Ok(()) => {
-                        if policy.success() {
-                            let _ = sender.send(RemoteEvent::Recovered);
-                        }
-                    }
-                    Err(_) => {
-                        let Some(delay) = policy.failure() else {
-                            ending = "Connection lost; checks stopped";
-                            break;
-                        };
-                        let _ = sender.send(RemoteEvent::Retrying);
-                        tokio::time::sleep(delay).await;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(400)).await;
-            }
-            if policy.expired(Instant::now()) {
-                ending = "Session expired";
-            }
-            worker_stop.store(true, Ordering::SeqCst);
-            worker_cancel.store(true, Ordering::SeqCst);
-            worker_consent.store(false, Ordering::SeqCst);
-            let _ = client.disconnect().await;
-            let _ = sender.send(RemoteEvent::Ended(ending.into()));
+            *stop = Some(Stop {
+                reason: bye_reason(reason),
+                at: Instant::now(),
+            });
+            true
         });
+    }
+
+    pub fn wait_for_bye(&self) {
+        let remaining = self.stop.borrow().map_or(Duration::ZERO, |stop| {
+            Duration::from_millis(limits::BYE_SEND_MS).saturating_sub(stop.at.elapsed())
+        });
+        let _ = self.stopped.recv_timeout(remaining);
+    }
+}
+
+fn bye_reason(reason: &EndReason) -> Option<ByeReason> {
+    match reason {
+        EndReason::Stopped => Some(ByeReason::FriendDisconnect),
+        EndReason::Closed => Some(ByeReason::FriendClosed),
+        EndReason::Logoff => Some(ByeReason::Logoff),
+        EndReason::SystemShutdown => Some(ByeReason::SystemShutdown),
+        EndReason::ClosedByWindows => Some(ByeReason::ClosedByWindows),
+        _ => None,
+    }
+}
+
+pub fn windows_end_reason(ending: bool, flags: u32) -> Option<EndReason> {
+    if !ending {
+        return None;
+    }
+    Some(if flags & ENDSESSION_LOGOFF != 0 {
+        EndReason::Logoff
+    } else if flags & ENDSESSION_CLOSEAPP != 0 {
+        EndReason::ClosedByWindows
+    } else {
+        EndReason::SystemShutdown
+    })
+}
+
+pub fn spawn_remote(started: Instant) -> RemoteLink {
+    let (sender, events) = mpsc::channel();
+    let (stop, receiver) = watch::channel(None);
+    let (finished, stopped) = mpsc::channel();
+    let pause = Arc::new(AtomicBool::new(false));
+    let journal = Arc::new(Mutex::new(ActionJournal::default()));
+    let streams = Arc::new(Mutex::new(Streams::default()));
+    let local = LocalSession {
+        stop: receiver,
+        pause: pause.clone(),
+        streams: streams.clone(),
+        journal: journal.clone(),
+        started,
+    };
+    let thread = thread::spawn(move || {
+        if let (Some(site), Ok(runtime)) = (
+            site::SUPPORT.as_ref(),
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build(),
+        ) {
+            runtime.block_on(support_client::run_with_console(
+                site.endpoint,
+                local,
+                |event| {
+                    let _ = sender.send(event);
+                },
+            ));
+            runtime.shutdown_background();
+        } else {
+            let _ = sender.send(RemoteEvent::Ended("Support connection unavailable"));
+        }
+        let _ = finished.send(());
     });
     RemoteLink {
         events,
-        stop,
         pause,
-        cancel_current,
-        consent,
-        worker: Some(worker),
+        journal,
+        streams,
+        stop,
+        stopped,
+        thread,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_close_disconnect_and_windows_end_have_distinct_reasons() {
+        assert_eq!(
+            bye_reason(&EndReason::Closed),
+            Some(ByeReason::FriendClosed)
+        );
+        assert_eq!(
+            bye_reason(&EndReason::Stopped),
+            Some(ByeReason::FriendDisconnect)
+        );
+        assert_eq!(windows_end_reason(false, ENDSESSION_LOGOFF), None);
+        for (flags, reason) in [
+            (0, ByeReason::SystemShutdown),
+            (ENDSESSION_CLOSEAPP, ByeReason::ClosedByWindows),
+            (ENDSESSION_LOGOFF, ByeReason::Logoff),
+            (ENDSESSION_LOGOFF | ENDSESSION_CLOSEAPP, ByeReason::Logoff),
+        ] {
+            assert_eq!(
+                bye_reason(&windows_end_reason(true, flags).unwrap()),
+                Some(reason)
+            );
+        }
     }
 }

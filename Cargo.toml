@@ -9,10 +9,15 @@ publish = false
 rust-version = "1.98"
 build = "build.rs"
 
-# The root package and xtask both run under the plain `cargo test` and `cargo clippy` gates.
+[lints.clippy]
+ignore_without_reason = "deny"
+
+# Run the root package, toolkit wire crate and both tools under the default gates.
 [workspace]
-members = ["xtask"]
-default-members = [".", "xtask"]
+members = ["xtask", "tools/deny-patched", "crates/support-wire"]
+default-members = [".", "xtask", "tools/deny-patched", "crates/support-wire"]
+# patches/ holds patched dependencies, not members; their own lints are upstream's.
+exclude = ["patches"]
 
 [lib]
 name = "diagnostics"
@@ -21,32 +26,48 @@ name = "diagnostics"
 name = "DiagnosticTool"
 path = "src/gui/main.rs"
 
+[[bin]]
+name = "e2e_friend"
+path = "src/bin/e2e_friend.rs"
+required-features = ["e2e"]
+
 [features]
 default = []
 live_support = []
+# Test-only connection overrides for the end-to-end harness; refused in release builds.
+e2e = []
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.22"
+bip0039 = { version = "0.14", default-features = false }
 crc32fast = "1"
 flate2 = "1"
-jsonwebtoken = { version = "10", default-features = false, features = ["rust_crypto", "use_pem"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# P-256 key agreement for sealed recovery keys: ring's ephemeral keys open only one key each.
+p256 = { version = "0.14", default-features = false, features = ["alloc", "ecdh"] }
+# Reads and writes the uncompressed points the hello and the dashboard carry.
+elliptic-curve = { version = "0.14", default-features = false, features = ["sec1"] }
 printpdf = { version = "=0.12.8", default-features = false, features = ["text_layout"] }
 # Writes the README screenshots; only the debug-build screenshot mode uses it.
 png = "0.18"
 rand = "0.9"
 ring = "0.17"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
-rmcp = { version = "3", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3.11", features = ["server", "macros", "transport-io"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+support-wire = { path = "crates/support-wire" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "net", "time", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+webpki-roots = "1"
+zeroize = "1"
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Properties",
+    "Win32_Devices_Usb",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -58,6 +79,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinHttp",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
@@ -81,6 +103,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Ole",
     "Win32_System_Performance",
     "Win32_System_Power",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Services",
@@ -106,9 +129,9 @@ embed-resource = "3"
 [dev-dependencies]
 rand08 = { package = "rand", version = "0.8" }
 rcgen = "=0.14.10"
-rmcp = { version = "3", default-features = false, features = ["client", "transport-io"] }
-rsa = { version = "0.9", features = ["pem"] }
-tower = { version = "0.5", features = ["util"] }
+rmcp = { version = "3.11", default-features = false, features = ["client", "transport-io"] }
+# The e2e adapter test reads operator_mcp's stdio pipes as files.
+tokio = { version = "1", features = ["fs"] }
 
 # panic stays unwind: a worker thread that panics must not take the GUI down.
 [profile.release]
@@ -116,3 +139,40 @@ lto = true
 codegen-units = 1
 incremental = false
 panic = "unwind"
+
+# Test binaries keep file and line for backtraces without full debuginfo, which made most
+# of a warm forge test build: about 20 test executables of the root crate, each linked.
+[profile.test]
+debug = "line-tables-only"
+
+# Tests only, optimized but still with debug assertions and overflow checks: the key
+# filter's every-split fixtures run 16 KiB streams at each of 16 Ki cuts, and screenshot
+# mode compresses 15 PNGs. Unoptimized they took 88 s and 44 s of forge CI.
+[profile.test.package.support-wire]
+opt-level = 3
+
+[profile.test.package.png]
+opt-level = 3
+
+[profile.test.package.fdeflate]
+opt-level = 3
+
+[profile.test.package.flate2]
+opt-level = 3
+
+[profile.test.package.miniz_oxide]
+opt-level = 3
+
+[profile.test.package.crc32fast]
+opt-level = 3
+
+[profile.test.package.simd-adler32]
+opt-level = 3
+
+[profile.test.package.adler2]
+opt-level = 3
+
+# rmcp 3.11.0 with chrono (RUSTSEC-2026-0543, unmaintained) replaced by jiff, wire bytes unchanged:
+# the forge's rmcp fork at b38136c72b6d72c091385cbfed2a4d344a030cf4, copied without tests/.
+[patch.crates-io]
+rmcp = { path = "patches/rmcp" }

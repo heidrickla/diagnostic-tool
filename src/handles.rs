@@ -98,6 +98,35 @@ pub(crate) fn ioctl(
     Ok(bytes)
 }
 
+/// Cycles one verified hub port through a hub handle held by the caller until this returns.
+/// The caller proves the current occupant immediately before calling this function.
+pub(crate) fn cycle_usb_port(hub: &Handle, port: u32) -> Result<u32, u32> {
+    use windows_sys::Win32::Devices::Usb::{IOCTL_USB_HUB_CYCLE_PORT, USB_CYCLE_PORT_PARAMS};
+
+    let params = USB_CYCLE_PORT_PARAMS {
+        ConnectionIndex: port,
+        StatusReturned: 0,
+    };
+    // SAFETY: USB_CYCLE_PORT_PARAMS is an eight-byte plain-data IOCTL buffer.
+    let input = unsafe {
+        std::slice::from_raw_parts(
+            (&params as *const USB_CYCLE_PORT_PARAMS).cast::<u8>(),
+            std::mem::size_of::<USB_CYCLE_PORT_PARAMS>(),
+        )
+    };
+    let (reply, _) = ioctl_all(hub, IOCTL_USB_HUB_CYCLE_PORT, input, input.len())?;
+    cycle_status(&reply)
+}
+
+fn cycle_status(reply: &[u8]) -> Result<u32, u32> {
+    let status = reply
+        .get(4..8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or(ERROR_INVALID_DATA)?;
+    Ok(status)
+}
+
 /// `ioctl`, with the whole output buffer, the bytes the driver did not write left zero,
 /// and the count the driver gave.
 fn ioctl_all(
@@ -197,6 +226,26 @@ fn open(path: &str, access: Access, flags: u32) -> Result<Handle, u32> {
 /// `HeldDisk`.
 pub(crate) fn query(path: &str) -> Result<Handle, u32> {
     open(path, Access::Query, 0)
+}
+
+/// The recovery process's other disk and volume readers enter here before their first read.
+pub(crate) fn source_access(
+    name: &'static str,
+) -> Result<crate::recovery::source_access::UnboundToken, String> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(17);
+    loop {
+        match crate::recovery::source_access::SourceAccess::enter_unbound(name) {
+            Ok(token) => return Ok(token),
+            Err(reason)
+                if reason == "a source USB port is being cycled" && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(reason) => return Err(reason),
+        }
+    }
 }
 
 /// Opens disk `number` with no access right, for queries that bind nothing to it.
@@ -1483,3 +1532,10 @@ impl SctDrive {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl HeldDisk {
+    pub(crate) fn with_test_handle(number: u32, handle: Handle) -> Self {
+        Self { number, handle }
+    }
+}

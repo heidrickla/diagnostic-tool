@@ -1,0 +1,13 @@
+{
+  "body": {
+    "data": "Get-Date\r",
+    "epoch": 2,
+    "offset": 4096,
+    "type": "console_input"
+  },
+  "ch": "console",
+  "v": [
+    2,
+    0
+  ]
+}

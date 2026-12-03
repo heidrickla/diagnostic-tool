@@ -51,7 +51,7 @@ pub enum Entry {
 pub trait Tree {
     fn list(&mut self, folder: &Path) -> Result<Vec<Entry>, String>;
     fn open(&mut self, file: &Path, len: u64) -> Result<Box<dyn BlockSource>, ReadError>;
-    fn times(&mut self, path: &Path) -> Times;
+    fn times(&mut self, path: &Path) -> Result<Times, String>;
     /// Whether the source's own records of the file at `path` are damaged, so its copy
     /// ends damaged however much of it is read: a file system read directly can say so.
     fn damaged(&mut self, _path: &Path) -> bool {
@@ -84,8 +84,9 @@ pub struct Volume {
 
 impl Volume {
     /// `root` is any path on the volume; its sector size sets the read alignment.
-    pub fn new(root: &Path) -> Self {
+    pub fn new(root: &Path) -> Result<Self, String> {
         use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+        let _source = crate::handles::source_access("mounted source volume geometry")?;
         let top = root.ancestors().last().unwrap_or(root);
         let name = super::disk::wide(&top.to_string_lossy());
         let (mut per_cluster, mut sector, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
@@ -104,12 +105,13 @@ impl Volume {
         } else {
             4096
         };
-        Self { sector }
+        Ok(Self { sector })
     }
 }
 
 impl Tree for Volume {
     fn list(&mut self, folder: &Path) -> Result<Vec<Entry>, String> {
+        let _source = crate::handles::source_access("mounted source folder listing")?;
         let reader = std::fs::read_dir(folder).map_err(|e| e.to_string())?;
         let mut entries = Vec::new();
         for item in reader {
@@ -159,10 +161,11 @@ impl Tree for Volume {
         TimedFile::open(file, len, self.sector).map(|f| Box::new(f) as Box<dyn BlockSource>)
     }
 
-    fn times(&mut self, path: &Path) -> Times {
+    fn times(&mut self, path: &Path) -> Result<Times, String> {
+        let _source = crate::handles::source_access("mounted source file metadata")?;
         std::fs::symlink_metadata(path)
             .map(|m| times_of(&m))
-            .unwrap_or_default()
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -250,6 +253,17 @@ pub struct Report {
 }
 
 impl Report {
+    pub fn failed(reason: String, folder: &Folder, settings: &Settings) -> Self {
+        Self {
+            outcome: Outcome::Failed(reason),
+            ledger: Ledger::default(),
+            skipped: Vec::new(),
+            log: folder.path().join(settings.log_name),
+            log_error: None,
+            unlisted: 0,
+        }
+    }
+
     /// Files copied in full with every part read.
     pub fn copied(&self) -> usize {
         self.ledger.complete()
@@ -283,6 +297,7 @@ pub fn prepare(
     }
     let mut disks: Vec<u32> = disk.into_iter().collect();
     for source in sources {
+        let _source = crate::handles::source_access("mounted source volume lookup")?;
         disks.extend(crate::tools::drives::device::disks_of_path(source)?);
     }
     let guard = Guard::new(disks);
@@ -528,7 +543,16 @@ impl Copier<'_> {
             return Ok(());
         };
         let parent = self.job_folder(made, parts)?;
-        let times = self.tree.times(&job.source);
+        let times = match self.tree.times(&job.source) {
+            Ok(times) => times,
+            Err(why) => {
+                self.skip(
+                    &job.source,
+                    &format!("source metadata was unavailable: {why}"),
+                );
+                return Ok(());
+            }
+        };
         match job.file {
             None => self.first_pass(&job.source, parent, name, times, job.leave_out),
             Some(len) => {
@@ -1161,8 +1185,8 @@ mod tests {
             }
         }
 
-        fn times(&mut self, _path: &Path) -> Times {
-            when(1_400_000_000)
+        fn times(&mut self, _path: &Path) -> Result<Times, String> {
+            Ok(when(1_400_000_000))
         }
 
         fn damaged(&mut self, path: &Path) -> bool {
@@ -1246,6 +1270,69 @@ mod tests {
             &AtomicBool::new(false),
             &Progress::default(),
         )
+    }
+
+    #[test]
+    fn unavailable_source_metadata_skips_the_file() {
+        struct NoTimes;
+        impl Tree for NoTimes {
+            fn list(&mut self, _: &Path) -> Result<Vec<Entry>, String> {
+                panic!("listing reached")
+            }
+            fn open(&mut self, _: &Path, _: u64) -> Result<Box<dyn BlockSource>, ReadError> {
+                panic!("source file opened")
+            }
+            fn times(&mut self, _: &Path) -> Result<Times, String> {
+                Err("cycle still in flight".into())
+            }
+        }
+        let dir = folder("metadata-refused");
+        let source = PathBuf::from(r"X:\source.bin");
+        let job = Job {
+            source: source.clone(),
+            into: vec![OsString::from("source.bin")],
+            file: Some(8),
+            leave_out: &[],
+        };
+        let report = run_jobs(
+            &mut NoTimes,
+            &[job],
+            &held(&dir),
+            &Guard::new([9999]),
+            &settings(false),
+            &AtomicBool::new(false),
+            &Progress::default(),
+        );
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.copied(), 0);
+        assert_eq!(
+            report.skipped,
+            vec![(
+                source,
+                "source metadata was unavailable: cycle still in flight".into()
+            )]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mounted_metadata_refusal_is_returned_to_the_copier() {
+        let source = include_str!("copy.rs");
+        let volume = source.split("impl Tree for Volume {").nth(1).unwrap();
+        let times = volume
+            .split("fn times(&mut self, path: &Path)")
+            .nth(1)
+            .unwrap();
+        let times = times.split("\n    }").next().unwrap();
+        assert!(times.contains("source_access(\"mounted source file metadata\")?"));
+        assert!(!times.contains("Times::default()"));
+    }
+
+    #[test]
+    fn mounted_metadata_failure_is_not_a_default_timestamp() {
+        let missing =
+            std::env::temp_dir().join(format!("diagtool-missing-metadata-{}", std::process::id()));
+        assert!(Volume { sector: 512 }.times(&missing).is_err());
     }
 
     /// The guard: a file whose records the source says are damaged is copied, read in full,
@@ -1456,7 +1543,7 @@ mod tests {
             self.opened.push(file.to_path_buf());
             self.tree.open(file, len)
         }
-        fn times(&mut self, path: &Path) -> Times {
+        fn times(&mut self, path: &Path) -> Result<Times, String> {
             self.tree.times(path)
         }
     }
@@ -1613,18 +1700,15 @@ mod tests {
     /// The guard: the same swap to a folder on the disk being recovered writes nothing there.
     #[test]
     fn a_second_pass_never_writes_through_a_swapped_folder() {
-        use crate::tools::drives::device::disks_of_path;
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"target\tmp");
-        std::fs::create_dir_all(&base).unwrap();
-        let into = base.join(format!("diagtool-copy-swap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&into);
+        let Some((source, destination, disk)) = crate::recovery::test_disks::other_disk(
+            "a_second_pass_never_writes_through_a_swapped_folder",
+        ) else {
+            return;
+        };
+        let into = destination.0.join("copy");
         std::fs::create_dir_all(&into).unwrap();
-        let source_side = folder("swaptarget");
-        let disk = disks_of_path(&source_side).unwrap()[0];
-        assert!(
-            !disks_of_path(&into).unwrap().contains(&disk),
-            "the temporary folder and the target folder share disk {disk}; this test needs two disks"
-        );
+        let source_side = source.0.join("swap-target");
+        std::fs::create_dir(&source_side).unwrap();
         std::fs::write(source_side.join("b.bin"), b"customer data").unwrap();
         let sub = into.join(r"src\sub");
         let moved = into.join(r"src\sub-moved");
@@ -1646,9 +1730,8 @@ mod tests {
             &Progress::default(),
         );
         assert!(swapping.swap.is_none(), "the second pass never ran");
-        if swapped == Some(true) {
-            std::fs::remove_dir(&sub).unwrap();
-        }
+        assert_eq!(swapped, Some(true), "the folder could not be swapped");
+        std::fs::remove_dir(&sub).unwrap();
         assert_eq!(
             std::fs::read(source_side.join("b.bin")).unwrap(),
             b"customer data"
@@ -1673,7 +1756,7 @@ mod tests {
             .unwrap();
         assert!(made.status.success());
         let into = folder("realdst");
-        let mut volume = Volume::new(&source);
+        let mut volume = Volume::new(&source).unwrap();
         let report = run(
             &mut volume,
             std::slice::from_ref(&source),
@@ -1814,31 +1897,50 @@ mod tests {
     #[test]
     fn a_log_cut_at_any_byte_never_reads_as_complete_unless_whole() {
         for once in [false, true] {
-            let mut whole = None;
-            for cut in 0.. {
-                let dir = folder(&format!("cutlog-{once}-{cut:05}"));
-                let mut log_wrap = |file: File| -> Box<dyn Write + Send> {
-                    Box::new(CutLog {
-                        file,
-                        left: cut,
-                        once,
-                        failed: false,
-                    })
-                };
-                let (report, log) = copy_logged(&dir, &mut log_wrap);
-                drop(report.ledger);
-                std::fs::remove_dir_all(&dir).unwrap();
-                let Some(why) = report.log_error else {
-                    whole = Some((cut, log));
-                    break;
-                };
-                assert_eq!(why, "the destination is full");
-                assert!(
-                    !log.ends_with(LOG_END) && !log.lines().any(|l| l == LOG_END),
-                    "cut at byte {cut}, once {once}:\n{log}"
-                );
-            }
-            let (cut, log) = whole.unwrap();
+            // Each cut is a whole copy in its own folder, so the cuts run on every core.
+            // Workers take cuts in order and stop past the first whole log, so every cut
+            // before it is checked.
+            let next = AtomicU64::new(0);
+            let whole: Mutex<Option<(usize, String)>> = Mutex::new(None);
+            let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+            std::thread::scope(|scope| {
+                for _ in 0..workers {
+                    scope.spawn(|| loop {
+                        let cut = next.fetch_add(1, Ordering::Relaxed) as usize;
+                        let past_whole = |found: &Option<(usize, String)>| {
+                            found.as_ref().is_some_and(|(at, _)| *at < cut)
+                        };
+                        if past_whole(&whole.lock().unwrap()) {
+                            break;
+                        }
+                        let dir = folder(&format!("cutlog-{once}-{cut:05}"));
+                        let mut log_wrap = |file: File| -> Box<dyn Write + Send> {
+                            Box::new(CutLog {
+                                file,
+                                left: cut,
+                                once,
+                                failed: false,
+                            })
+                        };
+                        let (report, log) = copy_logged(&dir, &mut log_wrap);
+                        drop(report.ledger);
+                        std::fs::remove_dir_all(&dir).unwrap();
+                        let Some(why) = report.log_error else {
+                            let mut found = whole.lock().unwrap();
+                            if !past_whole(&found) {
+                                *found = Some((cut, log));
+                            }
+                            break;
+                        };
+                        assert_eq!(why, "the destination is full");
+                        assert!(
+                            !log.ends_with(LOG_END) && !log.lines().any(|l| l == LOG_END),
+                            "cut at byte {cut}, once {once}:\n{log}"
+                        );
+                    });
+                }
+            });
+            let (cut, log) = whole.into_inner().unwrap().unwrap();
             assert!(cut > 500, "the log is {cut} bytes");
             assert!(
                 log.ends_with(&format!("\r\nFinished. Copied 1 file (3.0 kB), 1 damaged, 0 incomplete, 1 skipped.\r\n{LOG_END}")),

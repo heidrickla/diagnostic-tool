@@ -91,6 +91,7 @@ fn all_volumes() -> Result<Vec<Volume>, String> {
 
 /// `all_volumes` itself, on the bounded call's thread.
 fn all_volumes_now() -> Result<Vec<Volume>, String> {
+    let _source = handles::source_access("recovery volume inventory")?;
     let mut out = Vec::new();
     let mut name = vec![0u16; 64];
     // SAFETY: `name` is writable for its stated length.
@@ -1161,7 +1162,7 @@ mod tests {
         let mut source =
             crate::recovery::open_source(&crate::recovery::SourceChoice::Disk(number)).unwrap();
         let stem = image::stem_for(&source.describe());
-        let plan = image::plan(source.as_ref(), &folder, &stem).unwrap();
+        let plan = image::plan(source.as_ref(), &folder, &stem, image::space_of).unwrap();
         let (image_path, map_path) = (plan.image.clone(), plan.map_path.clone());
         let mut rescue = image::Rescue::open(plan, source.as_ref()).unwrap();
         let settings = image::Settings::for_len(source.len());

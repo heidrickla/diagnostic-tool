@@ -11,12 +11,7 @@ use crate::clock;
 use crate::events::{self, Event, Limit, LogRead, Query, ReadError};
 
 pub const TOOL: Tool = Tool {
-    name: "timeline",
-    summary: "what changed and what failed, by day: installs, updates, drivers, crashes",
-    usage: "\
-Usage: toolkit timeline [options]
-  --days N   days to cover, 1 to 365 (default 14)
-  --all      list each failure instead of one line per kind per day",
+    spec: &support_wire::catalog::TIMELINE,
     run,
 };
 
@@ -196,6 +191,7 @@ fn start_type_note(log: &str, limit: Limit) -> String {
     let why = match limit {
         Limit::Count => format!("the {START_TYPE_LIMIT}-event limit"),
         Limit::Time => "the time limit".into(),
+        Limit::Cancelled => "cancellation".into(),
     };
     format!(
         "{log}: service start type changes (event 7040) stopped at {why}, older ones are missing."

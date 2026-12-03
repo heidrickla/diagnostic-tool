@@ -216,6 +216,16 @@ fn hardware_events() -> Outcome {
 /// Every check's outcome in the order of `checks::CHECKS`, finished and saved: clear rows,
 /// flagged ones and two serious ones about the second drive.
 pub fn session() -> Session {
+    survey_session(false)
+}
+
+pub const SUPPORT_WORDS: &str = "anchor meadow lantern pebble violet";
+
+pub fn support_session() -> Session {
+    survey_session(true)
+}
+
+fn survey_session(hold_open: bool) -> Session {
     let results = [
         parsed("os.version", "10.0.26100.2314"),
         parsed("hardware.inventory", INVENTORY),
@@ -256,7 +266,7 @@ pub fn session() -> Session {
         )),
     ];
     let now = Instant::now();
-    let mut session = Session::new(now, Duration::from_secs(300), false);
+    let mut session = Session::new(now, Duration::from_secs(300), hold_open);
     for outcome in results {
         let id = session.start_next(now).expect("a waiting check");
         session.finish(id, outcome, now + Duration::from_millis(1300));

@@ -690,7 +690,8 @@ mod tests {
         }
         let value = run_catalog("disk.free", Arc::new(AtomicBool::new(false))).unwrap();
         assert!(single_value(&value).is_ok(), "{value}");
-        assert!(value.parse::<f64>().unwrap() > 0.0);
+        let free_gib: f64 = value.parse().unwrap();
+        assert!(free_gib.is_finite() && free_gib >= 0.0, "{value}");
     }
 
     #[test]

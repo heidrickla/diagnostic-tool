@@ -533,22 +533,7 @@ pub enum Kind {
     Tile,
 }
 
-/// Status of a check row, a bullet or a badge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Tone {
-    Neutral = 0,
-    Waiting,
-    Running,
-    Ok,
-    Flag,
-    Unavailable,
-    NotRun,
-    Yes,
-    No,
-    Warn,
-    Serious,
-}
+pub use support_wire::view::Tone;
 
 const HOT: isize = 1 << 16;
 const ON_CARD: isize = 1 << 17;

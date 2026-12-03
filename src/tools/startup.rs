@@ -25,18 +25,7 @@ use crate::runner::run_process_limited;
 use serde_json::json;
 
 pub const TOOL: Tool = Tool {
-    name: "startup",
-    summary: "what starts with Windows: Run keys, tasks, services, drivers, with signers",
-    usage: "\
-Usage: toolkit startup [--list] [--all]
-  --list  also list the other entries not signed by Microsoft (default: flagged
-          entries are listed, the rest counted per section)
-  --all   list every entry, including those signed by Microsoft
-
-Lists what starts with Windows and who published it: Run and RunOnce keys, Startup
-folders, scheduled tasks outside \\Microsoft\\, services and kernel or file-system drivers
-that are not disabled. An entry with a flag (unsigned, invalid signature, missing file,
-runs from AppData, Temp or Downloads, script host) is always listed.",
+    spec: &support_wire::catalog::STARTUP,
     run,
 };
 

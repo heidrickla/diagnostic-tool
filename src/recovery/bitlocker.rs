@@ -2,16 +2,15 @@
 //! their recovery key IDs while they stay locked, and unlocking and locking them through
 //! Windows (the Win32_EncryptableVolume class over WMI, reached through COM).
 //!
-//! The recovery key a technician types is a secret (recovery rule 7): it is held only in a
-//! `RecoveryKey`, which zeroes its memory when dropped, is never logged, never written to a
-//! report or a file, and is passed to Windows once. Every way of unlocking, typed or found
-//! later by a key lookup, goes through `unlock_with_key_text`.
+//! Typed recovery keys stay in zeroing buffers. Keys from lookup stay in `RecoveryKey`
+//! until the unlock prepares the Windows password buffer.
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use support_wire::key::{RecoveryKey, KEY_DIGITS};
 
 use super::timed::Waited;
 
@@ -36,7 +35,7 @@ pub fn is_bitlocker(boot: &[u8]) -> bool {
 
 /// A 48-digit recovery password, as eight groups of six digits joined by dashes. Its memory
 /// is overwritten with zeros when it is dropped; it has no Debug or Display.
-pub struct RecoveryKey {
+struct WmiPassword {
     /// Declared first: taken back after the text is zeroed and before it is freed.
     _shield: Option<DumpShield>,
     text: Vec<u16>,
@@ -44,7 +43,7 @@ pub struct RecoveryKey {
     _dumps: Option<crate::tools::crash_dumps::DumpExclusion>,
 }
 
-impl Drop for RecoveryKey {
+impl Drop for WmiPassword {
     fn drop(&mut self) {
         zero_u16(&mut self.text);
     }
@@ -200,7 +199,24 @@ pub fn zero_string(text: &mut String) {
     text.clear();
 }
 
-impl RecoveryKey {
+impl WmiPassword {
+    fn from_ascii_digits(digits: &[u8; KEY_DIGITS]) -> Self {
+        let mut text: Vec<u16> = Vec::with_capacity(56);
+        let shield = DumpShield::over(text.as_ptr().cast(), text.capacity() * 2);
+        for (index, &digit) in digits.iter().enumerate() {
+            if index > 0 && index % 6 == 0 {
+                text.push(u16::from(b'-'));
+            }
+            text.push(u16::from(digit));
+        }
+        text.push(0);
+        Self {
+            _shield: shield,
+            text,
+            _dumps: crate::tools::crash_dumps::exclusion_share(),
+        }
+    }
+
     /// Reads a recovery key as typed: 48 digits, with or without dashes or spaces between
     /// the groups. Each group of six is a multiple of 11 below 720,896, which BitLocker
     /// checks, so a mistyped digit is found here before Windows is asked. The error names
@@ -214,7 +230,7 @@ impl RecoveryKey {
                     if digits.1 == 48 {
                         return Err("A recovery key has 48 digits; this one has more.".into());
                     }
-                    digits.0[digits.1] = c as u8 - b'0';
+                    digits.0[digits.1] = c as u8;
                     digits.1 += 1;
                 }
                 '-' | ' ' | '\t' => {}
@@ -231,7 +247,7 @@ impl RecoveryKey {
         }
         let mut bad = Vec::new();
         for (index, group) in digits.0.chunks(6).enumerate() {
-            let mut value = group.iter().fold(0u32, |v, d| v * 10 + u32::from(*d));
+            let mut value = group.iter().fold(0u32, |v, d| v * 10 + u32::from(d - b'0'));
             if value % 11 != 0 || value >= 720_896 {
                 bad.push(index + 1);
             }
@@ -250,21 +266,7 @@ impl RecoveryKey {
                 if bad.len() == 1 { "it" } else { "them" }
             ));
         }
-        let mut text: Vec<u16> = Vec::with_capacity(56);
-        let shield = DumpShield::over(text.as_ptr().cast(), text.capacity() * 2);
-        for (index, d) in digits.0.iter().enumerate() {
-            if index > 0 && index % 6 == 0 {
-                text.push(u16::from(b'-'));
-            }
-            text.push(u16::from(b'0' + d));
-        }
-        drop(digits);
-        text.push(0);
-        Ok(Self {
-            _shield: shield,
-            text,
-            _dumps: crate::tools::crash_dumps::exclusion_share(),
-        })
+        Ok(Self::from_ascii_digits(&digits.0))
     }
 }
 
@@ -952,7 +954,7 @@ pub fn recovery_key_ids(device_id: &str) -> Result<Vec<String>, String> {
     })
 }
 
-/// The one way a volume is unlocked: `text` is the key as typed or as found by a lookup.
+/// Unlocks a volume with a key supplied as text.
 /// It is checked, passed to Windows once, and `text` is overwritten with zeros and
 /// emptied whatever happens. Never logged and never stored. `identity` is the volume as
 /// read just before: an unlock that ends after its time limit or Stop locks it again.
@@ -971,7 +973,7 @@ pub fn unlock_with_key_text(
             return Err(why);
         }
     };
-    let parsed = RecoveryKey::parse(text);
+    let parsed = WmiPassword::parse(text);
     zero_string(text);
     let key = parsed?;
     unlock_parsed(device_id, key, identity, cancel)
@@ -984,7 +986,7 @@ pub fn unlock_with_key_text(
 /// happened goes in the change record.
 fn unlock_parsed(
     device_id: &str,
-    key: RecoveryKey,
+    key: WmiPassword,
     identity: VolumeIdentity,
     cancel: Option<&AtomicBool>,
 ) -> Result<Relock, String> {
@@ -1034,7 +1036,7 @@ fn unlock_parsed(
 /// releases the object as soon as the call returns (`release_key_input`). Measured
 /// (`live_wmi_key_copies`): 6 UTF-16 copies and 1 ASCII copy in this process once WMI holds
 /// the key; 1 or 2 left after the overwrite and release, 5 or 6 without the overwrite.
-fn key_input(wmi: &Wmi, key: RecoveryKey) -> Result<Com, String> {
+fn key_input(wmi: &Wmi, key: WmiPassword) -> Result<Com, String> {
     let input = wmi.in_params("UnlockWithNumericalPassword")?;
     // SAFETY: the key's text is NUL-terminated.
     let bstr = unsafe { SysAllocString(key.text.as_ptr()) };
@@ -1156,6 +1158,7 @@ fn volume_state_within(
     device_id: &str,
     cancel: Option<&AtomicBool>,
 ) -> Result<VolumeState, String> {
+    let _source = crate::handles::source_access("BitLocker volume extents")?;
     let extents = crate::tools::drives::device::volume_extents(device_id)?;
     let status = status_within(device_id, cancel)?;
     let mut key_ids: Vec<String> = status
@@ -1187,6 +1190,7 @@ pub struct KeyText {
     text: String,
     /// This program stays out of crash dumps while the text lives.
     dumps: Option<crate::tools::crash_dumps::DumpExclusion>,
+    recovery: Option<RecoveryKey>,
 }
 
 impl KeyText {
@@ -1198,6 +1202,7 @@ impl KeyText {
             shield: DumpShield::over(text.as_ptr(), text.capacity()),
             text,
             dumps: crate::tools::crash_dumps::exclusion_share(),
+            recovery: None,
         }
     }
 
@@ -1211,6 +1216,7 @@ impl KeyText {
             shield,
             text: own,
             dumps: crate::tools::crash_dumps::exclusion_share(),
+            recovery: None,
         }
     }
 
@@ -1226,17 +1232,30 @@ impl KeyText {
             shield,
             text: own,
             dumps: crate::tools::crash_dumps::exclusion_share(),
+            recovery: None,
+        }
+    }
+
+    /// Moves a validated key from lookup into the unlock options.
+    pub fn from_recovery(key: RecoveryKey) -> Self {
+        Self {
+            shield: None,
+            text: String::new(),
+            dumps: None,
+            recovery: Some(key),
         }
     }
 
     /// The length of the text in bytes.
     pub fn len(&self) -> usize {
-        self.text.len()
+        self.recovery
+            .as_ref()
+            .map_or(self.text.len(), |_| KEY_DIGITS + 7)
     }
 
     /// Whether no text was given.
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
+        self.recovery.is_none() && self.text.is_empty()
     }
 
     /// The share of the exclusion from crash dumps this text holds.
@@ -1546,12 +1565,21 @@ fn unlock_noting(
         events(Event::Phase {
             text: "Unlocking".into(),
         });
-        Some(unlock_with_key_text(
-            &options.device_id,
-            &mut options.recovery_key.text,
-            before.identity.clone(),
-            Some(cancel),
-        )?)
+        let identity = before.identity;
+        Some(if let Some(key) = options.recovery_key.recovery.take() {
+            mark_key_held();
+            let _dumps = crate::tools::crash_dumps::keep_out_of_dumps()?;
+            let password = WmiPassword::from_ascii_digits(key.digits());
+            drop(key);
+            unlock_parsed(&options.device_id, password, identity, Some(cancel))?
+        } else {
+            unlock_with_key_text(
+                &options.device_id,
+                &mut options.recovery_key.text,
+                identity,
+                Some(cancel),
+            )?
+        })
     };
     let letter = vdisk::volumes_of_disk(disk)
         .into_iter()
@@ -1700,6 +1728,7 @@ fn lock_if_still(
     force: bool,
     expect: &Held,
 ) -> Result<(crate::restore::Swap<Held>, bool), String> {
+    let _source = crate::handles::source_access("BitLocker volume extents")?;
     let extents = crate::tools::drives::device::volume_extents(device_id)?;
     let device = device_id.to_string();
     let late_device = device.clone();
@@ -2186,26 +2215,26 @@ mod tests {
 
     #[test]
     fn a_recovery_key_is_checked_before_windows_is_asked() {
-        let key = RecoveryKey::parse(KEY).unwrap();
+        let key = WmiPassword::parse(KEY).unwrap();
         assert_eq!(
             String::from_utf16_lossy(&key.text[..key.text.len() - 1]),
             KEY
         );
         // Without dashes, or with spaces, it reads the same.
-        let bare = RecoveryKey::parse(&KEY.replace('-', "")).unwrap();
+        let bare = WmiPassword::parse(&KEY.replace('-', "")).unwrap();
         assert_eq!(bare.text, key.text);
-        assert!(RecoveryKey::parse(&KEY.replace('-', " ")).is_ok());
+        assert!(WmiPassword::parse(&KEY.replace('-', " ")).is_ok());
         // One wrong digit makes its group fail the multiple-of-11 check.
         let typo = KEY.replacen("333333", "333334", 1);
-        let err = RecoveryKey::parse(&typo).err().unwrap();
+        let err = WmiPassword::parse(&typo).err().unwrap();
         assert!(err.starts_with("Group 3 "), "{err}");
         assert!(!err.contains("333334"), "the digits are never repeated");
-        assert!(RecoveryKey::parse(&KEY[..50]).is_err());
-        assert!(RecoveryKey::parse(&format!("{KEY}-1")).is_err());
-        assert!(RecoveryKey::parse(&KEY.replacen('1', "a", 1)).is_err());
+        assert!(WmiPassword::parse(&KEY[..50]).is_err());
+        assert!(WmiPassword::parse(&format!("{KEY}-1")).is_err());
+        assert!(WmiPassword::parse(&KEY.replacen('1', "a", 1)).is_err());
         // A group at or above 65536 x 11 is not a key BitLocker makes.
         let high = KEY.replacen("700007", "720896", 1);
-        assert!(RecoveryKey::parse(&high).is_err());
+        assert!(WmiPassword::parse(&high).is_err());
     }
 
     /// The guard: the single unlock path empties the text it was given, whether the key is
@@ -2241,6 +2270,21 @@ mod tests {
         assert!(!json.contains("111111"), "{json}");
         assert!(json.contains("withheld"));
         assert!(!options.unlock_source_drive);
+
+        let key = RecoveryKey::parse(KEY).unwrap();
+        let block = key.digits().as_ptr();
+        let moved = UnlockOptions {
+            recovery_key: KeyText::from_recovery(key),
+            ..options
+        };
+        assert_eq!(serde_json::to_string(&moved).unwrap(), json);
+        assert!(moved.recovery_key.text.is_empty());
+        let moved = moved.recovery_key.recovery.as_ref().unwrap();
+        assert_eq!(moved.digits().as_ptr(), block);
+        assert_eq!(
+            WmiPassword::from_ascii_digits(moved.digits()).text,
+            WmiPassword::parse(KEY).unwrap().text
+        );
     }
 
     #[test]
@@ -2304,7 +2348,7 @@ mod tests {
     /// Drives the engine: scan, the source-drive refusal, a wrong key, the right key, a
     /// decrypted read through `SourceChoice::Volume`, and lock again.
     #[test]
-    #[ignore]
+    #[ignore = "needs administrator rights, a BitLocker test image or disk, and its recovery key"]
     fn live_bitlocker_scan_unlock_read_and_lock() {
         let cancel = AtomicBool::new(false);
         let events = |e: Event| println!("  event {e:?}");
@@ -2490,7 +2534,7 @@ mod tests {
     /// while the parsed key is held, after `key_input` (this program's copies zeroed, WMI's
     /// copy in the object), and after `release_key_input`.
     #[test]
-    #[ignore]
+    #[ignore = "needs the live Windows BitLocker WMI provider"]
     fn live_wmi_key_copies() {
         for overwrite in [true, false] {
             println!("overwrite before release: {overwrite}");
@@ -2503,7 +2547,7 @@ mod tests {
             .map(|_| format!("{:06}", rand::random::<u32>() % 65_536 * 11))
             .collect::<Vec<_>>()
             .join("-");
-        let key = RecoveryKey::parse(&typed).unwrap();
+        let key = WmiPassword::parse(&typed).unwrap();
         zero_string(&mut typed);
         let pattern: Vec<u16> = key.text[..key.text.len() - 1]
             .iter()
@@ -2555,7 +2599,7 @@ mod tests {
         assert_eq!(escaped.text.trim_end(), KEY);
         let at = escaped.text.as_ptr();
         assert!(freed_zeroed(at, || drop(escaped)));
-        let parsed = RecoveryKey::parse(KEY).unwrap();
+        let parsed = WmiPassword::parse(KEY).unwrap();
         let at = parsed.text.as_ptr().cast::<u8>();
         assert!(freed_zeroed(at, || drop(parsed)));
         let field = WideSecret(wide);

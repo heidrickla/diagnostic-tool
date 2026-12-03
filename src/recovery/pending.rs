@@ -645,7 +645,7 @@ mod tests {
     /// that was killed part way left: settles it as the next recovery window does, and
     /// prints what it did. Every entry is settled; none is a running process's.
     #[test]
-    #[ignore]
+    #[ignore = "needs administrator rights and DIAGTOOL_PENDING_FILE from an interrupted repair"]
     fn live_settle_what_a_killed_run_left() {
         let path = PathBuf::from(std::env::var("DIAGTOOL_PENDING_FILE").unwrap());
         println!("journal: {}", std::fs::read_to_string(&path).unwrap());

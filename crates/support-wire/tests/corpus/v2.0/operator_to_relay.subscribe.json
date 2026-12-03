@@ -1,0 +1,15 @@
+{
+  "body": {
+    "cursors": {
+      "console_offset": 0,
+      "log_index": 120
+    },
+    "session_id": "11111111111111111111111111111111",
+    "type": "subscribe"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

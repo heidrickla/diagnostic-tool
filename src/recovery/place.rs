@@ -14,12 +14,20 @@ use super::{writer, BlockSource};
 /// The folder of `image`, opened and checked through the guard of `source` (never on its
 /// drive), for the files kept and written beside the image.
 pub fn held(image: &Path, source: &dyn BlockSource) -> Result<(Guard, Folder), String> {
+    held_matching(image, source, None)
+}
+
+pub fn held_matching(
+    image: &Path,
+    source: &dyn BlockSource,
+    expected: Option<&dest::FolderProof>,
+) -> Result<(Guard, Folder), String> {
     let guard = Guard::of(&source.protected());
     let parent = image
         .parent()
         .ok_or_else(|| format!("{} is not a file in a folder", image.display()))?;
     let folder = guard
-        .base(parent)
+        .base_matching(parent, expected)
         .map_err(|e| format!("{} could not be opened: {e}", parent.display()))?;
     Ok((guard, folder))
 }

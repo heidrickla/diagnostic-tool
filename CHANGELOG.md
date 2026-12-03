@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Support session
+
+- A technician's click on a replica control is accepted when the control is still present, enabled and unchanged in the view showing now, however many versions the window has published since the technician saw it.
+- A friend signed in with a standard Windows account is told at once that the console is unavailable because the account is not an administrator. The administrator prompt is no longer raised for an account that cannot answer it.
+
+### Recovery commands
+
+- The elevated recovery copy answers commands from the same user on a named pipe. `DiagnosticTool.exe --recovery-command <verb>` reads every recovery window's state (`status`, `watch`) and drives them (`open-tool`, `start`, `stop`, `resume`, `fill-gaps`, `inspector`, `cycle-port`, `close`) through the same checks a click gets; a start that a person would be asked to confirm is refused with the dialog's words, and a window opened by a non-elevated launch cannot start disk reads until a person starts something in it.
+
+### USB port cycle
+
+- When a USB source drive stops answering during Rescue image or Fill the gaps, the run releases every handle it holds on the drive, cycles the drive's own USB port once, and carries on when the same drive returns by its own serial; it asks for a replug when the cycle is refused, fails, or the drive is not back in 60 seconds. On by default, with Off, a "Cycle the port" button while the run waits, and `toolkit usb-port --disk N [--cycle]`.
+
 ## 1.0.3, 2026-11-11
 
 ### Tool windows

@@ -1,0 +1,121 @@
+[
+  {
+    "v": 1,
+    "id": 1,
+    "verb": "status"
+  },
+  {
+    "v": 1,
+    "id": "watch-2",
+    "verb": "watch"
+  },
+  {
+    "v": 1,
+    "id": 3,
+    "verb": "open-tool rescue-image",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 4,
+    "verb": "open-tool rescue-copy",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 5,
+    "verb": "open-tool recover-files",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 6,
+    "verb": "open-tool find-by-type",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 7,
+    "verb": "open-tool image-as-drive",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 8,
+    "verb": "open-tool unlock-bitlocker",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 9,
+    "verb": "open-tool migrate-files",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 10,
+    "verb": "open-tool check-files",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 11,
+    "verb": "open-tool write-image",
+    "window": 3
+  },
+  {
+    "v": 1,
+    "id": 12,
+    "verb": "start",
+    "window": 4,
+    "to": "E:\\Recovery"
+  },
+  {
+    "v": 1,
+    "id": 13,
+    "verb": "stop",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 14,
+    "verb": "resume",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 15,
+    "verb": "fill-gaps start",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 16,
+    "verb": "fill-gaps stop",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 17,
+    "verb": "inspector open",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 18,
+    "verb": "inspector close",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 19,
+    "verb": "cycle-port",
+    "window": 4
+  },
+  {
+    "v": 1,
+    "id": 20,
+    "verb": "close",
+    "window": 4
+  }
+]

@@ -1,0 +1,26 @@
+{
+  "body": {
+    "actor": "operator",
+    "body": "param($Verbose)\nipconfig /flushdns\n",
+    "console": {
+      "epoch": 2,
+      "id": "77777777777777777777777777777777"
+    },
+    "exec_id": "22222222222222222222222222222222",
+    "machine": "5555555555555555555555555555555555555555555555555555555555555555",
+    "name": "Flush DNS",
+    "params": {
+      "Verbose": "1"
+    },
+    "script_id": "66666666666666666666666666666666",
+    "session_id": "11111111111111111111111111111111",
+    "type": "script_run",
+    "valid_for_ms": 58500,
+    "version": 3
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

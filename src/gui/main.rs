@@ -3,6 +3,7 @@
 
 mod app;
 mod bitlocker_view;
+mod command_channel;
 mod condition_strip;
 mod cpumem_view;
 mod crashdump_view;
@@ -237,22 +238,36 @@ fn start_heading() -> String {
 
 /// The start screen. Asking for help and choosing Start is the friend's authorization.
 fn consent(remote: bool) -> Dialog {
+    consent_for(remote, diagnostics::site::operator(), start_heading())
+}
+
+fn consent_for(remote: bool, operator: &str, heading: String) -> Dialog {
     let intro = if remote {
-        format!("Choose Start and the tool checks the whole system while you work, shows a code to read to {} and saves a findings report in your Documents folder. Closing the window ends it.", diagnostics::site::operator())
+        format!("Choose Start and the tool checks the whole system while you work, shows a code to read to {operator} and saves a findings report in your Documents folder. Closing the window ends it.")
     } else {
         "Choose Start and the tool checks the whole system while you work and saves a findings report in your Documents folder. Closing the window ends it.".into()
     };
+    let mut sections = vec![Section {
+        heading: Some("What the automatic checks read".into()),
+        items: vec![
+            Item::Yes("Windows, hardware, drive, event, crash and update information".into()),
+            Item::No("Not your personal files, passwords or screen".into()),
+        ],
+    }];
+    if remote {
+        sections.push(Section {
+            heading: Some("During remote support".into()),
+            items: vec![
+                Item::Para("Your technician can run commands on this PC as administrator while Diagnostic Tool is open.".into()),
+                Item::Para("Keep awake starts on. It keeps the display on and prevents idle sleep during support. Your technician can turn it off.".into()),
+            ],
+        });
+    }
     Dialog {
         window_title: "Diagnostic Tool".into(),
-        heading: start_heading(),
+        heading,
         intro,
-        sections: vec![Section {
-            heading: Some("What it reads".into()),
-            items: vec![
-                Item::Yes("Windows, hardware, drive, event, crash and update information".into()),
-                Item::No("Not your personal files, passwords or screen".into()),
-            ],
-        }],
+        sections,
         accept: "Start".into(),
         decline: Some("Close".into()),
         copy: None,
@@ -346,6 +361,7 @@ fn run_recovery(args: &[String]) {
         tell_launch_failed(&why);
         return;
     }
+    command_channel::serve(listener);
     message_loop(listener);
     // The window is gone; every change still in flight and every change held to be undone
     // ends, with its undo, before the process does, since ending would cut it off: each is
@@ -363,6 +379,31 @@ fn run_recovery(args: &[String]) {
     }
 }
 
+enum StartupLaunch {
+    Ordinary,
+    Recovery(recovery_view::Launch),
+    Helper(diagnostics::console::LaunchArgs),
+}
+
+fn startup_launch(args: &[String]) -> Result<StartupLaunch, String> {
+    if args.iter().skip(1).any(|arg| arg == "--elevated-helper") {
+        return diagnostics::console::LaunchArgs::parse(&args[1..]).map(StartupLaunch::Helper);
+    }
+    match recovery_view::parse_args(args).transpose()? {
+        Some(launch) => Ok(StartupLaunch::Recovery(launch)),
+        None => Ok(StartupLaunch::Ordinary),
+    }
+}
+
+/// Removes `--e2e-autostart` from the arguments and says whether it was there, so no later
+/// parser or the relaunch receiver ever sees it.
+#[cfg(feature = "e2e")]
+fn take_e2e_autostart(args: &mut Vec<String>) -> bool {
+    let before = args.len();
+    args.retain(|arg| arg != "--e2e-autostart");
+    args.len() != before
+}
+
 fn main() {
     unsafe {
         // DLLs load from System32 only, never from the folder the exe was downloaded to.
@@ -371,7 +412,26 @@ fn main() {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
     }
+    #[cfg(feature = "e2e")]
+    let (args, autostart) = {
+        let mut args: Vec<String> = std::env::args().collect();
+        let autostart = take_e2e_autostart(&mut args);
+        (args, autostart)
+    };
+    #[cfg(not(feature = "e2e"))]
     let args: Vec<String> = std::env::args().collect();
+    // The helper has no window, crash-note writer or single-instance handoff.
+    let launch = match startup_launch(&args) {
+        Ok(StartupLaunch::Helper(launch)) => {
+            std::process::exit(if diagnostics::console::run_helper(launch).is_ok() {
+                0
+            } else {
+                2
+            });
+        }
+        Err(_) if args.iter().skip(1).any(|arg| arg == "--elevated-helper") => return,
+        launch => launch,
+    };
     // Debug builds only: writes the README's screenshots from made-up readings. It runs
     // before the crash note, which would write beside the reports.
     #[cfg(debug_assertions)]
@@ -398,12 +458,19 @@ fn main() {
     if let Some(code) = run_command_line(&args) {
         std::process::exit(code);
     }
-    if let Some(launch) = recovery_view::parse_args(&args) {
-        if let Some(record) = launch.ok().and_then(|launch| launch.record) {
-            diagnostics::change_record::use_file(record);
+    match launch {
+        Ok(StartupLaunch::Recovery(launch)) => {
+            if let Some(record) = launch.record {
+                diagnostics::change_record::use_file(record);
+            }
+            run_recovery(&args);
+            return;
         }
-        run_recovery(&args);
-        return;
+        Err(why) => {
+            tell_launch_failed(&why);
+            return;
+        }
+        Ok(_) => {}
     }
     if crashdump_view::run_if_asked(&args) {
         return;
@@ -414,7 +481,17 @@ fn main() {
     }
     ui::start_gdiplus();
     ui::refresh_palette();
-    if !dialog::show(std::ptr::null_mut(), &consent(remote::remote_enabled())) {
+    let consent = consent(remote::remote_enabled());
+    // The autostart flag accepts this dialog, so Start needs no click.
+    #[cfg(feature = "e2e")]
+    let accepted = dialog::show_tracked(std::ptr::null_mut(), &consent, |window| {
+        if autostart {
+            dialog::press_accept(window);
+        }
+    });
+    #[cfg(not(feature = "e2e"))]
+    let accepted = dialog::show(std::ptr::null_mut(), &consent);
+    if !accepted {
         return;
     }
     let Some(window) = app::open() else {
@@ -442,7 +519,11 @@ fn run_command_line(args: &[String]) -> Option<i32> {
         AttachConsole, GetStdHandle, SetConsoleCtrlHandler, SetStdHandle, ATTACH_PARENT_PROCESS,
         STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
     };
-    let parsed = headless::parse(args)?;
+    let channel = args.get(1).is_some_and(|arg| arg == "--recovery-command");
+    let parsed = if channel { None } else { headless::parse(args) };
+    if !channel && parsed.is_none() {
+        return None;
+    }
     unsafe {
         AttachConsole(ATTACH_PARENT_PROCESS);
         for (which, name) in [
@@ -459,7 +540,10 @@ fn run_command_line(args: &[String]) -> Option<i32> {
         SetConsoleCtrlHandler(Some(stop_on_ctrl_c), 1);
     }
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    let exit = match parsed {
+    if channel {
+        return Some(command_channel::client(&args[2..], &mut out, &mut err));
+    }
+    let exit = match parsed.expect("the command mode was recognized") {
         Ok(Command::Help) => {
             let _ = out.write_all(headless::USAGE.as_bytes());
             Exit::Complete
@@ -583,6 +667,38 @@ mod tests {
         assert!(super::heading_fits(&heading), "{heading}");
     }
 
+    #[test]
+    fn t11_support_consent_discloses_administrator_commands_and_keep_awake_at_both_dpis() {
+        use crate::dialog::Item;
+        let dialog = super::consent(true);
+        let paragraphs: Vec<_> = dialog
+            .sections
+            .iter()
+            .flat_map(|part| &part.items)
+            .filter_map(|item| match item {
+                Item::Para(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for dpi in [96, 144] {
+            let fonts = crate::ui::fonts(dpi);
+            let width = diagnostics::ui_layout::scale(dpi, 400);
+            for phrase in ["administrator", "Keep awake"] {
+                let text = paragraphs
+                    .iter()
+                    .find(|text| text.contains(phrase))
+                    .unwrap_or_else(|| {
+                        panic!("support consent must disclose {phrase} at {dpi} DPI")
+                    });
+                assert!(
+                    crate::ui::text_height(std::ptr::null_mut(), fonts.body, text, width)
+                        <= diagnostics::ui_layout::scale(dpi, 60),
+                    "{phrase} must fit in three lines at {dpi} DPI"
+                );
+            }
+        }
+    }
+
     /// Whatever the name, the chosen heading fits, falling back to the generic one.
     #[test]
     fn any_name_gives_a_heading_that_fits() {
@@ -629,5 +745,30 @@ mod tests {
     #[test]
     fn ordinary_gui_build_has_no_remote_session() {
         assert!(!super::remote::remote_enabled());
+    }
+}
+
+#[cfg(all(test, feature = "e2e"))]
+mod e2e_flag_tests {
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_owned()).collect()
+    }
+
+    #[test]
+    fn the_flag_is_removed_and_reported() {
+        let mut given = args(&["DiagnosticTool.exe", "--e2e-autostart"]);
+        assert!(super::take_e2e_autostart(&mut given));
+        assert_eq!(given, args(&["DiagnosticTool.exe"]));
+        let mut plain = args(&["DiagnosticTool.exe"]);
+        assert!(!super::take_e2e_autostart(&mut plain));
+    }
+
+    #[test]
+    fn the_flag_never_reaches_the_recovery_launch() {
+        let mut given = args(&["x.exe", "--recovery", "--disk", "1", "--e2e-autostart"]);
+        assert!(super::take_e2e_autostart(&mut given));
+        let launch = super::recovery_view::parse_args(&given);
+        assert!(matches!(launch, Some(Ok(_))), "{launch:?}");
+        assert_eq!(given, args(&["x.exe", "--recovery", "--disk", "1"]));
     }
 }

@@ -1,0 +1,11 @@
+{
+  "body": {
+    "signature": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "type": "proof"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

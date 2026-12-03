@@ -1,0 +1,15 @@
+{
+  "body": {
+    "epoch": 3,
+    "exit_code": 3,
+    "held_back": 0,
+    "session_id": "11111111111111111111111111111111",
+    "status": "closed",
+    "type": "console_state"
+  },
+  "ch": "console",
+  "v": [
+    2,
+    0
+  ]
+}

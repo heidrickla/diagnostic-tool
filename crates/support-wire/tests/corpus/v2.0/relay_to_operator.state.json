@@ -1,0 +1,68 @@
+{
+  "body": {
+    "connections": [
+      {
+        "auto_connect": false,
+        "created_ms": 1794000000000,
+        "id": "44444444444444444444444444444444",
+        "keep_awake": true,
+        "machines": [
+          {
+            "app_version": "1.0.0",
+            "fingerprint": "5555555555555555555555555555555555555555555555555555555555555555",
+            "first_contact_ms": 1794000000000,
+            "label": "Test desktop",
+            "last_contact_ms": 1794000001000,
+            "public_key": "7777777777777777777777777777777777777777777777777777777777777777",
+            "removal_ms": 1796592000000,
+            "windows_version": "10.0.26100"
+          }
+        ],
+        "name": "Rivers",
+        "notes": "Twins' desktop"
+      }
+    ],
+    "sessions": [
+      {
+        "connection_id": "44444444444444444444444444444444",
+        "console_open": true,
+        "expires_ms": 1794028800000,
+        "keep_awake": {
+          "held": true,
+          "since_ms": 1794000000000
+        },
+        "lifecycle": {
+          "attempts": 3,
+          "grace_left_seconds": 540,
+          "state": "reconnecting"
+        },
+        "link": {
+          "down_bytes_per_s": 512,
+          "reconnects": 1,
+          "rtt_ms": 48,
+          "up_bytes_per_s": 2048
+        },
+        "machine": "5555555555555555555555555555555555555555555555555555555555555555",
+        "progress": {
+          "done": 3,
+          "phase": "checking",
+          "running": "Event logs",
+          "total": 14
+        },
+        "session_id": "11111111111111111111111111111111",
+        "started_ms": 1794000000000
+      }
+    ],
+    "type": "state",
+    "unpaired": {
+      "addresses": 16,
+      "held": 32,
+      "total": 32
+    }
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

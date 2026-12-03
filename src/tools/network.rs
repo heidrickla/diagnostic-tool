@@ -21,11 +21,7 @@ use dns::{Outcome, Resolved, ServerResult};
 use icmp::Reach;
 
 pub const TOOL: Tool = Tool {
-    name: "network",
-    summary: "adapter, gateway, DNS, proxy, hosts file and Wi-Fi signal",
-    usage: "\
-Usage: toolkit network [--quick]
-  --quick   3 echoes per target instead of 10 and shorter waits (about 10 s at most)",
+    spec: &support_wire::catalog::NETWORK,
     run,
 };
 

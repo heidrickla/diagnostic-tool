@@ -6,9 +6,7 @@ use super::{Args, Output, Tool};
 use crate::events;
 
 pub const TOOL: Tool = Tool {
-    name: "battery",
-    summary: "laptop battery wear: design against full-charge capacity, cycles",
-    usage: "Usage: toolkit battery",
+    spec: &support_wire::catalog::BATTERY,
     run,
 };
 

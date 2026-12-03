@@ -620,7 +620,7 @@ mod tests {
 
     /// Needs the internet and an update address that holds a signed release.
     #[test]
-    #[ignore]
+    #[ignore = "needs internet access and an update source configured with a signed release"]
     fn the_published_release_verifies_and_downloads() {
         let Some(source) = SOURCE.as_ref() else {
             eprintln!("skipped: this build has no update source in site.toml");
@@ -637,7 +637,7 @@ mod tests {
 
     /// Needs the internet: an unauthenticated API request answers 401.
     #[test]
-    #[ignore]
+    #[ignore = "needs network access to the live GitHub API"]
     fn the_https_reader_reports_the_server_status() {
         assert_eq!(
             http::get("https://api.github.com/user", 4096),

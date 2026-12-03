@@ -104,3 +104,53 @@ fn gui_exe_version_resource_carries_package_version() {
         env!("CARGO_PKG_VERSION")
     );
 }
+
+// The e2e feature adds the DT_E2E_* names, so only a build without it is checked.
+#[cfg(not(feature = "e2e"))]
+#[test]
+fn gui_exe_holds_no_e2e_override_or_test_root() {
+    let bytes = exe_bytes();
+    let wide: Vec<u8> = "DT_E2E_"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    for (what, needle) in [
+        ("DT_E2E_", b"DT_E2E_".to_vec()),
+        ("UTF-16 DT_E2E_", wide),
+        ("the e2e autostart flag", b"--e2e-autostart".to_vec()),
+        ("a PEM certificate", b"-----BEGIN CERTIFICATE".to_vec()),
+    ] {
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "the exe contains {what}"
+        );
+    }
+}
+
+// The adapter's test token path exists only in an e2e build; a default build must hold none of it.
+#[cfg(not(feature = "e2e"))]
+#[test]
+fn operator_mcp_exe_holds_no_test_token_path() {
+    let path = env!("CARGO_BIN_EXE_operator_mcp");
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    let wide = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    for (what, needle) in [
+        ("DT_E2E_", b"DT_E2E_".to_vec()),
+        ("UTF-16 DT_E2E_", wide("DT_E2E_")),
+        ("the test token variable", b"ACCESS_TOKEN".to_vec()),
+        (
+            "the edge's own assertion header",
+            b"cf-access-jwt-assertion".to_vec(),
+        ),
+        ("a PEM certificate", b"-----BEGIN CERTIFICATE".to_vec()),
+    ] {
+        assert!(
+            !bytes.windows(needle.len()).any(|w| w == needle),
+            "operator_mcp contains {what}"
+        );
+    }
+    assert!(
+        bytes.windows(15).any(|w| w == b"cf-access-token"),
+        "operator_mcp does not name the Access token header, so the search above read nothing"
+    );
+}

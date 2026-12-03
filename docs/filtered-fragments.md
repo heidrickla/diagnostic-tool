@@ -1,0 +1,21 @@
+# Filtered fragments
+
+`support-wire::text::Filtered` owns redacted display text and its scanner provenance. A recognized key's digits become a private non-UTF-8 digit in the retained source shape. Span projection maps that shape to generated withholding marks and retained terminal controls. Complete original keys do not survive in the shape. Partial candidate state keeps its numeric residue until it can be decided.
+
+Constructors, joined text, cut text, JSON values and typed map labels use the same fragment representation. A cut truncates the fragment along its spans, never inside a generated mark, and reads the result again, so the kept part keeps its source shape. Collision suffixes belong to the displayed label and cannot reset the original content reading. Public JSON keeps the existing text format; provenance is local to the producer and is never a wire field. A marker a person typed has no provenance.
+
+Display JSON is a projection, never an internal transport. Every serializer, binary ones included, gets only the redacted text. `Content::capture` takes each typed `Filtered` and `StreamText` leaf by reference: the leaf's serializer hands its shared fragment to the capture that armed it, and the capture restores the previous hand-over state when it ends or fails, so a nested or failed capture cannot pass a leaf to another. `Content::from_json` and `Filtered`'s deserializer read only external input, the wire and free-form JSON, where text has no provenance.
+
+The outbound encoder captures the envelope, joins its leaves in serialized order, carries the scanner between frames, and keeps protocol metadata outside that reading. Console projection masks bytes in place to preserve offsets. The content tree owns map-label reconciliation.
+
+The action journal reads each record in place with `MessageFilter::filter_record`. `Content::filter_typed` captures the record, reads it after the journal's carry, and gives each typed leaf its own filtered fragment back by identity through `TypedText`, which visits every `Filtered` field and map label once. A leaf shared by two fields is split first, because each place reads differently. The stored record, and every `JournalEntries` page sent from it, therefore reads the source shape: a key withheld when a field was made still continues its run into the next field and the next record. The carry moves on only when every leaf took its reading; otherwise the journal records that the details are unavailable.
+
+## Zeroing
+
+Shown text can hold partial key residue, digits kept until the run is decided. Its owners zero it when freed: `Fragment` text and source, including text replaced by a redaction or a collision label; the content tree's map labels (`Name`); `FilteredMap` labels; and the scalar JSON owner (`Scrubbed`), which also holds `FilteredJson`'s value. Leaves move between owners by reference, not by serde copies, and the journal measures a record's JSON length without keeping a copy.
+
+## Serialized order
+
+A withheld map label sorts differently from its original, so filtering can move the label and its value within the map. The scanner continuation handed to the next frame must be the reading of the texts in the order the encoder writes them. `Content::filter` owns this for the outbound encoder, `FilteredJson` and the action journal's `MessageFilter::filter_record`. Each pass reads the captured texts, never an earlier pass's redacted and abstracted output, in the order the previous pass serialized. It stops when the order it read is the order it produced and keeps that pass's carry. Withheld ranges accumulate across passes, so a pass that moves anything has newly withheld label bytes, and the order settles.
+
+Two earlier owners broke this. Keeping the first pass's carry let a continuation through after a label moved behind later text. Keeping the last pass's carry read sources the first pass had already abstracted after a carry still holding a real partial digit, so a run recognized across the frame boundary was lost. The journal filter had its own single-pass JSON walk with the first problem, then read its records through display JSON, so a generated mark read as typed text and broke the run it ended; it now reads the typed record in place. A frame that fails to encode does not advance the session's carry.

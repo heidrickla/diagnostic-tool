@@ -1,0 +1,21 @@
+{
+  "body": {
+    "counts": [
+      {
+        "count": 3,
+        "kind": "console",
+        "state": "failed"
+      }
+    ],
+    "first_ms": 1794000000000,
+    "from": 10,
+    "last_ms": 1794000060000,
+    "to": 19,
+    "type": "journal_gap"
+  },
+  "ch": "action",
+  "v": [
+    2,
+    0
+  ]
+}

@@ -5,25 +5,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::{Args, Output, Tool};
-use crate::events::{self, Group, Limit, LogRead, Query, ReadError, Summary, Tier};
+use crate::events::{self, Excerpt, Group, Limit, LogRead, Query, ReadError, Summary, Tier};
 
 pub const TOOL: Tool = Tool {
-    name: "events",
-    summary: "event log kinds ranked by significance, or one kind's message",
-    usage: "\
-Usage: toolkit events [options]
-  --log NAME        log to read; repeat for more (default System and Application)
-  --source NAME     only this event source; repeatable
-  --id N            only this event id (0 to 65535); repeatable
-  --level NAME      critical, error, warning, information or verbose; repeatable
-                    (default critical, error and warning)
-  --hours N         time range in hours, 1 to 8760, or
-  --days N          time range in days (default 7, at most 365)
-  --noise           also list kinds the noise table hides
-  --top N           kinds to list, 1 to 10000 (default 30)
-  --limit N         newest events read per log, 1 to 100000 (default 5000)
-  --excerpt         print the newest message of one kind instead; needs one
-                    --log, one --source and one --id",
+    spec: &support_wire::catalog::EVENTS,
     run,
 };
 
@@ -49,12 +34,13 @@ fn run(args: &Args) -> Result<Output, String> {
     query.per_log_limit = args.number("--limit", 5000, 1, 100_000)? as usize;
     let top = args.number("--top", 30, 1, 10_000)? as usize;
     let cancelled = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(60);
     if args.switch("--excerpt") {
         let ([log], [source], [id]) = (&query.logs[..], &query.providers[..], &query.ids[..])
         else {
             return Err("--excerpt needs one --log, one --source and one --id".into());
         };
-        return match events::excerpt(log, source, *id, query.since, &cancelled) {
+        return match events::excerpt(log, source, *id, query.since, deadline, &cancelled) {
             Ok(found) => Ok(excerpt_output(log, source, *id, found)),
             Err(error) => Err(message(error)),
         };
@@ -65,19 +51,21 @@ fn run(args: &Args) -> Result<Output, String> {
     if query.levels.is_empty() {
         query.levels = vec![1, 2, 3];
     }
-    let summary = events::read(&query, Instant::now() + Duration::from_secs(60), &cancelled)
-        .map_err(message)?;
+    let summary = events::read(&query, deadline, &cancelled).map_err(message)?;
     Ok(Output {
         text: events::report_lines(&query, &summary, top).join("\n"),
         data: survey_json(&query, &summary, top),
     })
 }
 
-fn excerpt_output(log: &str, source: &str, id: u32, found: Option<String>) -> Output {
-    let text = match &found {
+fn excerpt_output(log: &str, source: &str, id: u32, found: Excerpt) -> Output {
+    let mut text = match &found.text {
         Some(text) => text.clone(),
         None => format!("No {source} event {id} in {log} in that time range."),
     };
+    if found.limit == Some(Limit::Time) {
+        text.push_str("\nThe event log read reached the time limit.");
+    }
     Output {
         text,
         data: json!({
@@ -86,7 +74,8 @@ fn excerpt_output(log: &str, source: &str, id: u32, found: Option<String>) -> Ou
             "log": log,
             "source": source,
             "id": id,
-            "message": found,
+            "message": found.text,
+            "limit": found.limit.map(limit_name),
         }),
     }
 }
@@ -118,7 +107,7 @@ fn survey_json(query: &Query, summary: &Summary, listed: usize) -> Value {
     json!({
         "tool": "events",
         "mode": "survey",
-        "logs": query.logs,
+        "logs": query.distinct_logs().collect::<Vec<_>>(),
         "levels": query.levels.iter().map(|&l| events::level_name(l)).collect::<Vec<_>>(),
         "since_seconds": query.since.as_secs(),
         "kinds": summary
@@ -153,6 +142,7 @@ pub(crate) fn limit_name(limit: Limit) -> &'static str {
     match limit {
         Limit::Count => "event_count",
         Limit::Time => "time",
+        Limit::Cancelled => "cancelled",
     }
 }
 
@@ -290,12 +280,82 @@ mod tests {
     }
 
     #[test]
+    fn event_deadline_reads_repeated_log_names_once() {
+        let args = [
+            "--log",
+            "sYsTeM",
+            "--log",
+            "Application",
+            "--log",
+            "SYSTEM",
+            "--log",
+            "application",
+            "--log",
+            "sYsTeM",
+            "--limit",
+            "1",
+            "--json",
+        ]
+        .map(String::from);
+        let text = crate::tools::run("events", &args).unwrap();
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        let logs: Vec<_> = parsed["logs_read"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|read| read["log"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            logs,
+            ["sYsTeM", "Application"],
+            "each --log channel must be read once in first-seen order"
+        );
+    }
+
+    #[test]
     fn excerpt_json_names_a_missing_event() {
-        let output = excerpt_output("System", "disk", 7, None);
+        let output = excerpt_output(
+            "System",
+            "disk",
+            7,
+            Excerpt {
+                text: None,
+                limit: None,
+            },
+        );
         assert!(output.text.starts_with("No disk event 7"));
         assert!(output.data["message"].is_null());
-        let output = excerpt_output("System", "disk", 7, Some("text".into()));
+        assert!(output.data.get("limit").unwrap().is_null());
+        let output = excerpt_output(
+            "System",
+            "disk",
+            7,
+            Excerpt {
+                text: Some("text".into()),
+                limit: None,
+            },
+        );
         assert_eq!(output.data["message"], "text");
+        assert!(output.data.get("limit").unwrap().is_null());
         assert_eq!(output.text, "text");
+    }
+
+    #[test]
+    fn excerpt_output_reports_the_time_limit_in_text_and_json() {
+        let output = excerpt_output(
+            "System",
+            "disk",
+            7,
+            Excerpt {
+                text: Some("text".into()),
+                limit: Some(Limit::Time),
+            },
+        );
+        assert_eq!(output.data["message"], "text");
+        assert_eq!(output.data["limit"], "time");
+        assert_eq!(
+            output.text,
+            "text\nThe event log read reached the time limit."
+        );
     }
 }

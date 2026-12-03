@@ -1,0 +1,13 @@
+{
+  "body": {
+    "data": "PS C:\\> ",
+    "offset": 1048576,
+    "session_id": "11111111111111111111111111111111",
+    "type": "console_output"
+  },
+  "ch": "console",
+  "v": [
+    2,
+    0
+  ]
+}

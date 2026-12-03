@@ -261,7 +261,12 @@ impl CopyView {
         };
         ui::set_text(c.action, caption);
         ui::enable(c.action, enabled);
-        ui::enable(c.show_log, self.report.is_some());
+        ui::enable(
+            c.show_log,
+            self.report
+                .as_ref()
+                .is_some_and(|report| report.log.exists()),
+        );
         ui::enable(c.check, self.report.is_some());
         toolwin::set_empty(
             c.sources,
@@ -391,8 +396,12 @@ impl CopyView {
         };
         let (s, p) = (stop.clone(), progress.clone());
         let worker = thread::spawn(move || {
-            let mut volume = Volume::new(&sources[0]);
-            let report = copy::run(&mut volume, &sources, &folder, &guard, &settings, &s, &p);
+            let report = match Volume::new(&sources[0]) {
+                Ok(mut volume) => {
+                    copy::run(&mut volume, &sources, &folder, &guard, &settings, &s, &p)
+                }
+                Err(why) => Report::failed(why, &folder, &settings),
+            };
             let _ = sender.send(report);
         });
         self.notes.clear();
@@ -731,11 +740,10 @@ fn finished_notice(report: &copy::Report) -> (String, Tone) {
         Outcome::Finished | Outcome::Stopped => Tone::Neutral,
         _ => Tone::Warn,
     };
-    let mut text = format!(
-        "{}\nLog: {}",
-        copy::summary(report, &report.outcome),
-        report.log.display()
-    );
+    let mut text = copy::summary(report, &report.outcome);
+    if report.log.exists() || report.log_error.is_some() {
+        text.push_str(&format!("\nLog: {}", report.log.display()));
+    }
     if let Some(why) = &report.log_error {
         text.push_str(&format!(
             "\nThe log could not be written in full ({why}); it lacks its last line, \"{}\".",
@@ -783,6 +791,19 @@ mod tests {
             "{text}"
         );
         assert_eq!(tone, Tone::Warn);
+    }
+
+    #[test]
+    fn a_refused_source_open_does_not_offer_an_unmade_log() {
+        let report = copy::Report {
+            outcome: Outcome::Failed("source access is being cycled".into()),
+            ledger: Default::default(),
+            skipped: Vec::new(),
+            log: std::path::PathBuf::from(r"X:\Rescued files\Rescue copy log.txt"),
+            log_error: None,
+            unlisted: 0,
+        };
+        assert!(!finished_notice(&report).0.contains("\nLog:"));
     }
 
     #[test]

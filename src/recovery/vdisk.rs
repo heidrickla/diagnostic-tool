@@ -1494,6 +1494,9 @@ mod tests {
         let path = temp("late.img");
         let image: Vec<u8> = (0..8192u32).map(|i| (i % 249) as u8).collect();
         std::fs::write(&path, &image).unwrap();
+        // The test owns this image; inherited compression is not its footer-lifetime subject.
+        make_plain(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), image);
         let mut footed = Footed::put_on(&path).unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192 + FOOTER);
         let (held, is_held) = mpsc::channel();
@@ -1559,7 +1562,7 @@ mod tests {
     /// under D:\diagtool-qa\vdisk. Attaches it read-only, lists its volumes, detaches, and
     /// checks the file is byte-for-byte the length it was.
     #[test]
-    #[ignore]
+    #[ignore = "needs administrator rights and a raw image named by DIAGTOOL_VDISK_IMAGE"]
     fn live_attach_a_raw_image_read_only() {
         let path = PathBuf::from(std::env::var("DIAGTOOL_VDISK_IMAGE").unwrap());
         if let Some(why) = plain_needed(&path).unwrap() {

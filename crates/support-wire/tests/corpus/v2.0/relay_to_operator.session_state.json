@@ -1,0 +1,44 @@
+{
+  "body": {
+    "heads": {
+      "console_offset": 1052672,
+      "log_index": 181,
+      "monitor_ms": 1794000000000
+    },
+    "session": {
+      "connection_id": "44444444444444444444444444444444",
+      "console_open": true,
+      "expires_ms": 1794028800000,
+      "keep_awake": {
+        "held": true,
+        "since_ms": 1794000000000
+      },
+      "lifecycle": {
+        "attempts": 3,
+        "grace_left_seconds": 540,
+        "state": "reconnecting"
+      },
+      "link": {
+        "down_bytes_per_s": 512,
+        "reconnects": 1,
+        "rtt_ms": 48,
+        "up_bytes_per_s": 2048
+      },
+      "machine": "5555555555555555555555555555555555555555555555555555555555555555",
+      "progress": {
+        "done": 3,
+        "phase": "checking",
+        "running": "Event logs",
+        "total": 14
+      },
+      "session_id": "11111111111111111111111111111111",
+      "started_ms": 1794000000000
+    },
+    "type": "session_state"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

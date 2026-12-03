@@ -684,7 +684,7 @@ fn only_this_checks_own_reports_are_skipped() {
 /// Needs a folder named by DIAGTOOL_VERIFY_DIR (a corpus of real and damaged files): checks
 /// it, writes its report there, and prints every row.
 #[test]
-#[ignore]
+#[ignore = "needs a writable DIAGTOOL_VERIFY_DIR containing intact and damaged files"]
 fn the_folder_named_by_the_environment() {
     let dir = PathBuf::from(std::env::var("DIAGTOOL_VERIFY_DIR").unwrap());
     let cancel = AtomicBool::new(false);

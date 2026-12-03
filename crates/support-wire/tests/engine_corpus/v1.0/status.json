@@ -1,0 +1,38 @@
+{
+  "windows": [
+    {
+      "id": 4,
+      "kind": "rescue-image",
+      "commandable": true,
+      "source": {
+        "disk_number": 3,
+        "serial": "Disk serial",
+        "image_path": null
+      },
+      "run_state": "paused",
+      "phase": "copying",
+      "position": 65536,
+      "rescued_bytes": 32768,
+      "bad_bytes": 512,
+      "non_trimmed_bytes": 512,
+      "non_scraped_bytes": 0,
+      "untried_bytes": 32768,
+      "pause_reasons": [
+        "Waiting for the drive"
+      ],
+      "waiting_for_drive": true,
+      "port_cycle": {
+        "available": false,
+        "unavailable_reason": "A port cycle is pending",
+        "request_state": "pending",
+        "result": null,
+        "abandoned_calls": []
+      },
+      "destination_folder": "E:\\Recovery",
+      "events_log": "E:\\Recovery\\Disk 3.events.jsonl",
+      "recent_commands": [
+        "start: done"
+      ]
+    }
+  ]
+}

@@ -413,6 +413,21 @@ pub fn open_beside(guard: &Guard, folder: &Folder, name: &OsStr) -> io::Result<F
     }
 }
 
+/// Reopens an image's existing events log through a checked destination folder.
+pub fn open_existing_events(image: &Path, protected: &dest::Protected) -> io::Result<File> {
+    crate::live::reading("the recovery command event log");
+    let parent = image
+        .parent()
+        .ok_or_else(|| io::Error::other("the image has no folder"))?;
+    let guard = Guard::of(protected);
+    let folder = guard.base(parent)?;
+    let path = super::events::path_for(image);
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the events log has no name"))?;
+    guard.open_existing(&folder, name)
+}
+
 /// Makes a rescue copy's log, the file its ledger writes each row to as a file ends.
 pub fn create_log(guard: &Guard, folder: &Folder, name: &OsStr) -> io::Result<File> {
     guard.create_new(folder, name)

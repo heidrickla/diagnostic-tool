@@ -8,18 +8,24 @@ use std::time::{Duration, Instant};
 
 use diagnostics::checks::{self, Grade, Outcome};
 use diagnostics::session::{CheckState, EndReason, Phase, Session};
-use diagnostics::ui_layout::{self, grid, main_layout, scale, Rect};
+use diagnostics::support_client::{
+    ConsoleAccess, UiClick, ViewSlot, CONSOLE_OPEN_CONTROL, SESSION_LIFETIME,
+};
+use diagnostics::ui_layout::{self, grid, scale, MainLayout, Rect};
 use diagnostics::{change_record, inventory_view, report, site, update};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use support_wire::view::{self, HardwareView, MainView, View};
+use windows_sys::Win32::Foundation::{
+    GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     GetStockObject, InvalidateRect, SetBkColor, SetDCBrushColor, SetTextColor, DC_BRUSH, HDC,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::dialog::{self, Dialog, Item, Section};
+use crate::dialog;
 use crate::help_pane;
 use crate::remote::{self, RemoteEvent, RemoteLink};
 use crate::ui::{self, wide, Kind, Tone};
@@ -32,6 +38,41 @@ const TICK: usize = 1;
 /// Control ids of rows that open a tool: ROW_BASE plus the row's index.
 const ROW_BASE: usize = 1024;
 const SPIN: usize = 2;
+pub(crate) const REPLICA_COMMAND: usize = 1 << 31;
+const KEEP_AWAKE_STATUS: &str = "Keeping this PC awake while the technician is connected.";
+const CONSOLE_STATUS: &str = "The technician has an administrator console open.";
+const BUSY_BADGE: &str = "The technician's service is busy";
+
+fn busy_subtitle(words: &str) -> String {
+    format!("Read these five words to your technician.\n{words}")
+}
+
+fn support_indicators(remote: &view::RemoteStatus) -> String {
+    [
+        remote.console_open.then_some(CONSOLE_STATUS),
+        remote.keep_awake.then_some(KEEP_AWAKE_STATUS),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
+fn display_operator() -> &'static str {
+    if diagnostics::live::forbidden() {
+        site::GENERIC_OPERATOR
+    } else {
+        site::operator()
+    }
+}
+
+fn display_operator_first() -> &'static str {
+    if diagnostics::live::forbidden() {
+        site::GENERIC_OPERATOR_FIRST
+    } else {
+        site::operator_first()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
@@ -57,8 +98,25 @@ const ACTIONS: [Action; 8] = [
     Action::Update,
 ];
 
-/// Buttons in one group: action, caption and whether it is enabled.
-type ButtonLine = Vec<(Action, String, bool)>;
+impl Action {
+    fn command(self, paused: bool) -> &'static str {
+        match self {
+            Self::Pause if paused => "ui.main.resume",
+            Self::Pause => "ui.main.pause",
+            Self::Stop => "ui.main.stop",
+            Self::Open => "ui.main.open_report",
+            Self::Folder => "ui.main.report_folder",
+            Self::SaveAs => "ui.main.save_as",
+            Self::Hardware => "ui.main.hardware",
+            Self::Close => "ui.main.close",
+            Self::Update => "ui.main.update",
+        }
+    }
+}
+
+fn row_command(check: &str) -> String {
+    format!("ui.main.tool.{check}")
+}
 
 struct Running {
     id: &'static str,
@@ -86,9 +144,16 @@ enum Link {
     #[default]
     Off,
     Starting,
+    Waiting,
     Code(String),
+    Busy(String),
     Paired,
     Retrying,
+}
+
+enum ClickTarget {
+    Control(HWND, usize, HWND),
+    Console,
 }
 
 struct Controls {
@@ -100,6 +165,7 @@ struct Controls {
     progress: HWND,
     rows: Vec<HWND>,
     message: HWND,
+    indicators: HWND,
     footer: HWND,
     buttons: Vec<(Action, HWND)>,
 }
@@ -110,7 +176,13 @@ struct App {
     running: Option<Running>,
     saved: Saved,
     remote: Option<RemoteLink>,
+    main_view: ViewSlot,
+    hardware_view: ViewSlot,
+    hardware_window: Option<HWND>,
     link: Link,
+    keep_awake: bool,
+    console_access: ConsoleAccess,
+    shutdown_pending: bool,
     activity: String,
     /// Why Open report or Show in folder did not work, shown until the next try.
     notice: Option<String>,
@@ -161,19 +233,14 @@ impl App {
         if let Some(running) = &self.running {
             running.cancel.store(true, Ordering::SeqCst);
         }
-        if let Some(remote) = &self.remote {
-            remote.cancel_current.store(true, Ordering::SeqCst);
-        }
     }
 
     fn end(&mut self, reason: EndReason) {
+        if let Some(remote) = &self.remote {
+            remote.end(&reason);
+        }
         if self.session.end(reason) {
             self.cancel_running();
-        }
-        if let Some(remote) = &self.remote {
-            remote.stop.store(true, Ordering::SeqCst);
-            remote.cancel_current.store(true, Ordering::SeqCst);
-            remote.consent.store(false, Ordering::SeqCst);
         }
     }
 
@@ -181,15 +248,20 @@ impl App {
         let session = self.session.clone();
         self.recorded = change_record::size();
         let repair = change_record::report_text(change_record::file());
+        let actions = self.remote.as_ref().map(|remote| remote.journal.clone());
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let details = diagnostics::tools::cpu_memory::details(&Default::default());
             let connection = App::connection_text();
+            let actions = actions
+                .map(|journal| journal.lock().unwrap().snapshot())
+                .unwrap_or_default();
             let report = report::Report {
                 session: &session,
                 version: env!("CARGO_PKG_VERSION"),
                 connection: &connection,
                 repair: &repair,
+                actions: &actions,
                 details: Some(&details),
             };
             let result = match destination {
@@ -201,8 +273,14 @@ impl App {
         self.saved = Saved::Saving(receiver);
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> Vec<UiClick> {
         let now = Instant::now();
+        if self.remote.is_some()
+            && self.session.remaining(now) <= SESSION_LIFETIME - SESSION_TIME
+            && self.session.stop_survey()
+        {
+            self.cancel_running();
+        }
         if let Some(running) = &self.running {
             let outcome = match running.result.try_recv() {
                 Ok(outcome) => Some(outcome),
@@ -223,24 +301,28 @@ impl App {
                 self.running = None;
             }
         }
-        if self.session.tick(now).is_some() {
+        if let Some(reason) = self.session.tick(now) {
             self.cancel_running();
+            if let Some(remote) = &self.remote {
+                remote.end(&reason);
+            }
         }
-        self.remote_events();
+        let clicks = self.remote_events();
         if self.running.is_none() {
             if let Some(id) = self.session.start_next(now) {
                 self.start_check(id);
             }
         }
-        if remote::remote_enabled()
-            && self.remote.is_none()
-            && !self.session.is_ended()
-            && self.session.progress().0 == self.session.progress().1
-        {
-            self.remote = Some(remote::spawn_remote());
+        if remote::remote_enabled() && self.remote.is_none() && !self.session.is_ended() {
+            self.remote = Some(remote::spawn_remote(
+                self.session.deadline() - SESSION_LIFETIME,
+            ));
             self.link = Link::Starting;
         }
-        if self.session.is_ended() && self.running.is_none() {
+        if self.session.is_ended()
+            && self.running.is_none()
+            && self.remote.as_ref().is_none_or(RemoteLink::is_finished)
+        {
             if let Saved::NotStarted = self.saved {
                 self.save_report(None);
             }
@@ -259,7 +341,16 @@ impl App {
         if matches!(self.saved, Saved::Done(_)) && change_record::size() > self.recorded {
             self.save_report(None);
         }
+        if let Some(remote) = &self.remote {
+            self.console_access = remote.streams.lock().unwrap().console_access();
+        }
         self.render();
+        if let Some(remote) = &self.remote {
+            let mut streams = remote.streams.lock().unwrap();
+            self.main_view.publish(&mut streams);
+            self.hardware_view.publish(&mut streams);
+        }
+        clicks
     }
 
     fn poll_update(&mut self) {
@@ -324,7 +415,8 @@ impl App {
         self.update = Update::Installing(receiver);
     }
 
-    fn remote_events(&mut self) {
+    fn remote_events(&mut self) -> Vec<UiClick> {
+        let mut clicks = Vec::new();
         let events: Vec<_> = self
             .remote
             .as_ref()
@@ -332,16 +424,25 @@ impl App {
             .unwrap_or_default();
         for event in events {
             match event {
-                RemoteEvent::Started(code) => self.link = Link::Code(code),
-                RemoteEvent::Paired | RemoteEvent::Recovered => self.link = Link::Paired,
+                RemoteEvent::Code(code) => self.link = Link::Code(code),
+                RemoteEvent::Waiting => self.link = Link::Waiting,
+                RemoteEvent::Paired => self.link = Link::Paired,
+                RemoteEvent::Busy(words) => self.link = Link::Busy(words),
                 RemoteEvent::Retrying => self.link = Link::Retrying,
+                RemoteEvent::Click(click) => clicks.push(click),
+                RemoteEvent::KeepAwake(state) => self.keep_awake = state.held,
+                RemoteEvent::Expiring => {
+                    self.notice = Some("The support session ends in five minutes.".into());
+                }
                 RemoteEvent::Activity(message) => self.activity = message,
                 RemoteEvent::Ended(reason) => {
                     self.link = Link::Off;
-                    self.end(EndReason::ConnectionEnded(reason));
+                    self.keep_awake = false;
+                    self.end(EndReason::ConnectionEnded(reason.into()));
                 }
             }
         }
+        clicks
     }
 
     fn toggle_pause(&mut self) {
@@ -366,20 +467,37 @@ impl App {
         self.render();
     }
 
-    fn status(&self) -> (Tone, String, String) {
+    fn view_status(&self) -> (Tone, String, String) {
+        if self.shutdown_pending && !self.session.is_ended() {
+            return (
+                Tone::Warn,
+                "Windows may be shutting down".into(),
+                self.activity.clone(),
+            );
+        }
+        if let Link::Busy(words) = &self.link {
+            if !self.session.is_ended() {
+                return (Tone::Warn, BUSY_BADGE.into(), busy_subtitle(words));
+            }
+        }
         let remote_status = match &self.link {
             Link::Code(code) => Some((
                 Tone::Running,
-                format!("Waiting for {}", site::operator()),
-                format!("Read this code to {}: {code}", site::operator()),
+                format!("Waiting for {}", display_operator()),
+                format!("Read this code to {}: {code}", display_operator()),
             )),
             Link::Paired => Some((
                 Tone::Ok,
-                format!("Connected to {}", site::operator()),
+                format!("Connected to {}", display_operator()),
                 format!(
                     "{} is connected. You can keep using your computer.",
-                    site::operator_first()
+                    display_operator_first()
                 ),
+            )),
+            Link::Waiting => Some((
+                Tone::Running,
+                format!("Waiting for {}", display_operator()),
+                "The support service is waiting for your technician to connect.".into(),
             )),
             Link::Retrying => Some((
                 Tone::Warn,
@@ -389,9 +507,9 @@ impl App {
             Link::Starting => Some((
                 Tone::Running,
                 "Connecting".into(),
-                format!("Connecting to {}'s support service.", site::operator()),
+                format!("Connecting to {}'s support service.", display_operator()),
             )),
-            Link::Off => None,
+            Link::Off | Link::Busy(_) => None,
         };
         match (self.session.phase(), &self.saved) {
             (Phase::Paused, _) => (
@@ -431,7 +549,7 @@ impl App {
         }
     }
 
-    fn message(&self) -> (Tone, String) {
+    fn view_message(&self) -> (Tone, String) {
         match &self.saved {
             _ if self.notice.is_some() => (Tone::Warn, self.notice.clone().unwrap_or_default()),
             Saved::Done(path) => (
@@ -446,7 +564,7 @@ impl App {
         }
     }
 
-    fn buttons(&self) -> (ButtonLine, ButtonLine) {
+    fn view_buttons(&self) -> impl Iterator<Item = (Action, String, bool)> {
         let has_inventory = !self.session.inventory().is_empty();
         let mut right = vec![(Action::Hardware, "View hardware".into(), has_inventory)];
         let left = match (&self.session.phase(), &self.saved) {
@@ -458,7 +576,16 @@ impl App {
                 };
                 vec![
                     (Action::Pause, pause.into(), true),
-                    (Action::Stop, "Stop".into(), true),
+                    (
+                        Action::Stop,
+                        if matches!(self.link, Link::Paired | Link::Retrying) {
+                            "Disconnect"
+                        } else {
+                            "Stop"
+                        }
+                        .into(),
+                        true,
+                    ),
                 ]
             }
             (Phase::Ended(_), Saved::Failed(_)) => {
@@ -476,62 +603,181 @@ impl App {
             let closable = !matches!(self.saved, Saved::NotStarted | Saved::Saving(_));
             right.push((Action::Close, "Close".into(), closable));
         }
-        (left, right)
+        right.extend(match &self.update {
+            Update::Available(release) => Some((
+                Action::Update,
+                format!("Update to {}", release.version),
+                self.session.is_ended()
+                    && !matches!(self.saved, Saved::NotStarted | Saved::Saving(_)),
+            )),
+            Update::Installing(_) => Some((Action::Update, "Updating".into(), false)),
+            Update::Off | Update::Checking(_) => None,
+        });
+        left.into_iter().chain(right)
     }
 
-    fn render(&mut self) {
-        let c = &self.controls;
-        let (tone, badge, subtitle) = self.status();
-        ui::set_tone(c.badge, tone);
-        ui::set_text(c.badge, &badge);
-        ui::set_text(c.subtitle, &subtitle);
+    fn view(&self, now: Instant) -> MainView {
+        let (tone, badge, subtitle) = self.view_status();
+        let kept_awake = self.keep_awake && !self.session.is_ended();
+        let console_open = self.console_access == ConsoleAccess::Open && !self.session.is_ended();
+        let (message_tone, message) = self.view_message();
         let (done, total) = self.session.progress();
-        ui::set_text(c.progress_left, &format!("{done} of {total} checks"));
-        ui::set_value(c.progress, (done * 1000 / total.max(1)) as u32);
-        ui::set_text(c.progress, &format!("{done} of {total} checks complete"));
-        let remaining = self.session.remaining(Instant::now()).as_secs();
+        let remaining = self.session.remaining(now).as_secs();
         let right = if self.session.is_ended() {
             String::new()
         } else {
             format!("Session ends in {}:{:02}", remaining / 60, remaining % 60)
         };
-        ui::set_text(c.progress_right, &right);
-        for (row, hwnd) in self.session.rows().iter().zip(&c.rows) {
-            let (tone, brief) = match &row.state {
-                CheckState::Waiting => (Tone::Waiting, "Waiting".to_string()),
-                CheckState::Running => (Tone::Running, "Checking".to_string()),
-                CheckState::NotRun => (Tone::NotRun, "Not run".to_string()),
-                CheckState::Done { outcome, .. } => match outcome {
-                    Outcome::Found(finding) => (
-                        match finding.grade {
-                            Grade::Serious => Tone::Serious,
-                            Grade::Flagged => Tone::Flag,
-                            Grade::Clear => Tone::Ok,
-                        },
-                        finding.brief.clone(),
-                    ),
-                    Outcome::Unavailable(_) => (Tone::Unavailable, "Unavailable".to_string()),
-                    Outcome::Stopped => (Tone::NotRun, "Not run".to_string()),
-                },
-            };
-            ui::set_tone(*hwnd, tone);
-            ui::set_text(*hwnd, &format!("{}: {brief}", row.label));
-        }
-        let (message_tone, message) = self.message();
-        ui::set_tone(c.message, message_tone);
-        ui::set_text(c.message, &message);
-        let (left, right) = self.buttons();
-        let plan: Vec<_> = left
-            .iter()
-            .chain(&right)
-            .map(|(action, caption, _)| (*action, caption.clone()))
+        let available = self.hardware_window.is_none();
+        let paused = *self.session.phase() == Phase::Paused;
+        let mut buttons: Vec<_> = self
+            .view_buttons()
+            .map(|(action, caption, enabled)| view::Button {
+                action: action.command(paused).into(),
+                caption: caption.as_str().into(),
+                enabled: enabled && available,
+            })
             .collect();
+        if matches!(self.link, Link::Paired) && self.console_access == ConsoleAccess::Closed {
+            buttons.push(view::Button {
+                action: CONSOLE_OPEN_CONTROL.into(),
+                caption: "Open administrator console".into(),
+                enabled: available && !self.session.is_ended(),
+            });
+        }
+        let rows: Vec<_> = self
+            .session
+            .rows()
+            .iter()
+            .map(|row| {
+                let (tone, brief) = match &row.state {
+                    CheckState::Waiting => (Tone::Waiting, "Waiting".to_string()),
+                    CheckState::Running => (Tone::Running, "Checking".to_string()),
+                    CheckState::NotRun => (Tone::NotRun, "Not run".to_string()),
+                    CheckState::Done { outcome, .. } => match outcome {
+                        Outcome::Found(finding) => (
+                            match finding.grade {
+                                Grade::Serious => Tone::Serious,
+                                Grade::Flagged => Tone::Flag,
+                                Grade::Clear => Tone::Ok,
+                            },
+                            finding.brief.clone(),
+                        ),
+                        Outcome::Unavailable(_) => (Tone::Unavailable, "Unavailable".to_string()),
+                        Outcome::Stopped => (Tone::NotRun, "Not run".to_string()),
+                    },
+                };
+                let opens_tool = crate::tools::tool_for(row.id).map(|_| {
+                    let action = row_command(row.id);
+                    buttons.push(view::Button {
+                        action: action.as_str().into(),
+                        caption: row.label.into(),
+                        enabled: available,
+                    });
+                    action.as_str().into()
+                });
+                view::Row {
+                    id: row.id.into(),
+                    label: row.label.into(),
+                    result: support_wire::text::Filtered::cut(&brief, 256),
+                    tone,
+                    opens_tool,
+                }
+            })
+            .collect();
+        MainView {
+            title: "Diagnostic Tool".into(),
+            badge: view::Badge {
+                tone,
+                text: badge.as_str().into(),
+            },
+            subtitle: subtitle.as_str().into(),
+            progress: view::ProgressBar {
+                done: done as u32,
+                total: total as u32,
+                left: format!("{done} of {total} checks").as_str().into(),
+                right: right.as_str().into(),
+            },
+            rows_page: view::Page {
+                offset: 0,
+                total: rows.len() as u32,
+            },
+            rows,
+            message: view::Message {
+                tone: message_tone,
+                text: support_wire::text::Filtered::cut(&message, 2048),
+            },
+            buttons,
+            remote: view::RemoteStatus {
+                link: match self.link {
+                    Link::Off => view::LinkStatus::Off,
+                    Link::Starting | Link::Waiting => view::LinkStatus::Starting,
+                    Link::Code(_) => view::LinkStatus::Code,
+                    Link::Busy(_) | Link::Retrying => view::LinkStatus::Retrying,
+                    Link::Paired => view::LinkStatus::Paired,
+                },
+                operator: matches!(self.link, Link::Paired).then(|| display_operator().into()),
+                keep_awake: kept_awake,
+                console_open,
+            },
+        }
+    }
+
+    fn render(&mut self) {
+        let c = &self.controls;
+        let view = self.view(Instant::now());
+        let indicators = support_indicators(&view.remote);
+        let relayout = ui::window_text(c.badge) != view.badge.text.as_str()
+            || ui::window_text(c.subtitle).lines().count() != view.subtitle.lines().count()
+            || ui::window_text(c.indicators).lines().count() != indicators.lines().count();
+        let paused = *self.session.phase() == Phase::Paused;
+        ui::set_text(c.title, &view.title);
+        ui::set_tone(c.badge, view.badge.tone);
+        ui::set_text(c.badge, &view.badge.text);
+        ui::set_text(c.subtitle, &view.subtitle);
+        ui::set_text(c.indicators, &indicators);
+        let view::ProgressBar {
+            done,
+            total,
+            left,
+            right,
+        } = &view.progress;
+        ui::set_text(c.progress_left, left);
+        ui::set_text(c.progress_right, right);
+        ui::set_value(c.progress, done * 1000 / total.max(&1));
+        ui::set_text(c.progress, &format!("{done} of {total} checks complete"));
+        for (row, hwnd) in view.rows.iter().zip(&c.rows) {
+            ui::set_tone(*hwnd, row.tone);
+            ui::set_text(*hwnd, &format!("{}: {}", row.label, row.result));
+            if row.opens_tool.is_some() {
+                ui::enable(*hwnd, self.hardware_window.is_none());
+            }
+        }
+        ui::set_tone(c.message, view.message.tone);
+        ui::set_text(c.message, &view.message.text);
+        let mut plan = Vec::new();
+        let mut first = None;
         for (action, hwnd) in &c.buttons {
-            let entry = left.iter().chain(&right).find(|(a, _, _)| a == action);
+            let entry = view
+                .buttons
+                .iter()
+                .find(|button| button.action == action.command(paused));
             ui::show(*hwnd, entry.is_some());
-            if let Some((_, caption, enabled)) = entry {
-                ui::set_text(*hwnd, caption);
-                ui::enable(*hwnd, *enabled);
+            if let Some(button) = entry {
+                ui::set_text(*hwnd, &button.caption);
+                ui::enable(*hwnd, button.enabled);
+                if *action == Action::Update {
+                    ui::set_kind(*hwnd, Kind::Update);
+                    self.place_update(*hwnd, &button.caption);
+                    continue;
+                }
+                plan.push((*action, button.caption.to_string()));
+                if button.enabled
+                    && first.is_none()
+                    && !matches!(action, Action::Hardware | Action::Close)
+                {
+                    first = Some(*hwnd);
+                }
                 let primary = matches!(action, Action::Open | Action::SaveAs);
                 let ghost = *action == Action::Hardware;
                 ui::set_kind(
@@ -546,34 +792,16 @@ impl App {
                 );
             }
         }
-        if let Some(hwnd) = self.button(Action::Update) {
-            let ended = self.session.is_ended()
-                && !matches!(self.saved, Saved::NotStarted | Saved::Saving(_));
-            let (visible, caption, enabled) = match &self.update {
-                Update::Available(release) => {
-                    (true, format!("Update to {}", release.version), ended)
-                }
-                Update::Installing(_) => (true, "Updating".to_string(), false),
-                Update::Off | Update::Checking(_) => (false, String::new(), false),
-            };
-            ui::show(hwnd, visible);
-            if visible {
-                ui::set_text(hwnd, &caption);
-                ui::enable(hwnd, enabled);
-                ui::set_kind(hwnd, Kind::Update);
-                self.place_update(hwnd, &caption);
-            }
-        }
         if plan != self.button_plan {
             self.button_plan = plan;
             self.layout();
-            let first = left
-                .first()
-                .and_then(|(action, _, enabled)| enabled.then(|| self.button(*action)).flatten());
             if let Some(first) = first {
                 unsafe { SetFocus(first) };
             }
+        } else if relayout {
+            self.layout();
         }
+        self.main_view.update(View::Main(view));
         let spinning = self.running.is_some() || matches!(self.saved, Saved::Saving(_));
         unsafe {
             if spinning {
@@ -595,7 +823,7 @@ impl App {
     /// The update button sits right-aligned on the footer line, below Close.
     fn place_update(&self, hwnd: HWND, caption: &str) {
         let dpi = ui::dpi_of(self.hwnd);
-        let layout = main_layout(dpi, self.controls.rows.len(), 2);
+        let layout = self.geometry(dpi);
         let w = ui::button_width(self.hwnd, caption) + scale(dpi, ui::UPDATE_ICON + 8);
         let h = scale(dpi, grid::BUTTON_H);
         ui::place(
@@ -609,11 +837,21 @@ impl App {
         );
     }
 
+    fn geometry(&self, dpi: u32) -> MainLayout {
+        ui_layout::main_layout_with_status(
+            dpi,
+            self.controls.rows.len(),
+            2,
+            ui::window_text(self.controls.subtitle).lines().count() as i32,
+            ui::window_text(self.controls.indicators).lines().count() as i32,
+        )
+    }
+
     /// Places every control for the window's DPI and fits the client area.
     fn layout(&self) {
         let dpi = ui::dpi_of(self.hwnd);
         let c = &self.controls;
-        let layout = main_layout(dpi, c.rows.len(), 2);
+        let layout = self.geometry(dpi);
         // The open help pane widens the window; the controls above keep their place.
         let client_w = layout.client_w + help_pane::room(self.hwnd, dpi);
         help_pane::place(self.hwnd, client_w, layout.client_h, dpi);
@@ -638,6 +876,7 @@ impl App {
             ui::place(*hwnd, *rect);
         }
         ui::place(c.message, layout.message);
+        ui::place(c.indicators, layout.indicators);
         ui::place(c.footer, layout.footer);
         let widths = |set: &[(Action, String)]| -> Vec<i32> {
             set.iter()
@@ -694,42 +933,110 @@ impl App {
         }
     }
 
-    fn hardware_dialog(&self) -> Dialog {
-        hardware_dialog(self.session.inventory())
+    fn click_target(&self, command: &str) -> Option<ClickTarget> {
+        if self.session.is_ended() {
+            return None;
+        }
+        if command.starts_with("ui.hardware.") {
+            let hwnd = self.hardware_window?;
+            let (control, id) = dialog::hardware_control(hwnd, command)?;
+            return Some(ClickTarget::Control(hwnd, id, control));
+        }
+        if unsafe { IsWindowEnabled(self.hwnd) } == 0 {
+            return None;
+        }
+        if command == CONSOLE_OPEN_CONTROL {
+            return Some(ClickTarget::Console);
+        }
+        let paused = *self.session.phase() == Phase::Paused;
+        if let Some(action) = ACTIONS
+            .iter()
+            .find(|action| action.command(paused) == command)
+        {
+            return Some(ClickTarget::Control(
+                self.hwnd,
+                *action as usize,
+                self.button(*action)?,
+            ));
+        }
+        let index = self
+            .session
+            .rows()
+            .iter()
+            .position(|row| row_command(row.id) == command)?;
+        Some(ClickTarget::Control(
+            self.hwnd,
+            ROW_BASE + index,
+            self.controls.rows[index],
+        ))
     }
 }
 
 /// The hardware view of the inventory check's fields.
-pub fn hardware_dialog(fields: &[(String, String)]) -> Dialog {
-    let pairs = |lines: Vec<String>| -> Vec<Item> {
+#[cfg(debug_assertions)]
+pub fn hardware_dialog(fields: &[(String, String)]) -> dialog::Dialog {
+    dialog::hardware(&hardware_view(fields))
+}
+
+fn hardware_view(fields: &[(String, String)]) -> HardwareView {
+    let pairs = |lines: Vec<String>| -> Vec<view::Item> {
         lines
             .into_iter()
             .map(|line| match line.split_once(": ") {
-                Some((key, value)) => Item::Pair(key.into(), value.into()),
-                None => Item::Para(line),
+                Some((key, value)) => view::Item::Pair {
+                    label: key.into(),
+                    value: support_wire::text::Filtered::cut(value, 256),
+                },
+                None => view::Item::Para {
+                    text: line.as_str().into(),
+                },
             })
             .collect()
     };
     let items = pairs(inventory_view::summary(fields));
-    let mut sections = vec![Section {
+    let mut sections = vec![view::Section {
         heading: None,
         items,
     }];
     let parts = inventory_view::module_details(fields);
     if !parts.is_empty() {
-        sections.push(Section {
+        sections.push(view::Section {
             heading: Some("Memory modules".into()),
             items: pairs(parts),
         });
     }
-    Dialog {
-        window_title: "Hardware - Diagnostic Tool".into(),
+    HardwareView {
+        title: "Hardware - Diagnostic Tool".into(),
         heading: "Hardware at a glance".into(),
         intro: "Reported by Windows. Before ordering parts, check the power supply, case size, connectors, cooling and compatibility by hand. Serial numbers are not collected.".into(),
+        sections_page: view::Page { offset: 0, total: sections.len() as u32 },
         sections,
-        accept: "Done".into(),
-        decline: None,
-        copy: Some("Copy all".into()),
+        buttons: [("ui.hardware.done", "Done"), ("ui.hardware.copy", "Copy all")]
+            .into_iter()
+            .map(|(action, caption)| view::Button { action: action.into(), caption: caption.into(), enabled: true })
+            .collect(),
+    }
+}
+
+fn tick() {
+    for click in with_app(App::tick).unwrap_or_default() {
+        let prepared = with_app(|app| {
+            let slot = if click.command.starts_with("ui.hardware.") {
+                &app.hardware_view
+            } else {
+                &app.main_view
+            };
+            (slot.for_click(&click), app.click_target(&click.command))
+        });
+        if let Some((views, target)) = prepared {
+            click.dispatch(&views, target, |target| {
+                if let ClickTarget::Control(hwnd, id, control) = target {
+                    unsafe {
+                        SendMessageW(hwnd, WM_COMMAND, id | REPLICA_COMMAND, control as LPARAM)
+                    };
+                }
+            });
+        }
     }
 }
 
@@ -909,9 +1216,25 @@ fn on_command(hwnd: HWND, id: usize) {
             }
         }
         Action::Hardware => {
-            // Build the dialog, release the app, then run the modal loop.
-            if let Some(content) = with_app(|app| app.hardware_dialog()) {
-                dialog::show(hwnd, &content);
+            if let Some(mut model) = with_app(|app| hardware_view(app.session.inventory())) {
+                let content = dialog::hardware(&model);
+                dialog::show_tracked(hwnd, &content, |window| {
+                    with_app(|app| {
+                        app.hardware_window = Some(window);
+                        app.hardware_view.open(View::Hardware(model.clone()));
+                        app.render();
+                    });
+                });
+                model.heading = "Hardware view closed".into();
+                model.intro = Default::default();
+                model.sections.clear();
+                model.sections_page = Default::default();
+                model.buttons.clear();
+                with_app(|app| {
+                    app.hardware_window = None;
+                    app.hardware_view.update(View::Hardware(model));
+                    app.render();
+                });
             }
         }
         Action::Close => unsafe {
@@ -924,6 +1247,42 @@ fn on_command(hwnd: HWND, id: usize) {
             });
         }
     }
+}
+
+pub(crate) fn record_hardware_click(hwnd: HWND, command: &str) {
+    with_app(|app| {
+        if app.hardware_window == Some(hwnd) {
+            if let Some(remote) = &app.remote {
+                remote.streams.lock().unwrap().friend_click(command);
+            }
+        }
+    });
+}
+
+fn record_main_click(id: usize) {
+    with_app(|app| {
+        let Some(remote) = app.remote.as_ref().filter(|remote| !remote.is_finished()) else {
+            return;
+        };
+        let command = if id >= ROW_BASE {
+            app.session
+                .rows()
+                .get(id - ROW_BASE)
+                .map(|row| row_command(row.id))
+        } else {
+            ACTIONS
+                .iter()
+                .find(|action| **action as usize == id)
+                .map(|action| {
+                    action
+                        .command(*app.session.phase() == Phase::Paused)
+                        .to_owned()
+                })
+        };
+        if let Some(command) = command {
+            remote.streams.lock().unwrap().friend_click(&command);
+        }
+    });
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -950,12 +1309,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }),
                 // The pane's paragraphs are to read; a click on one does nothing.
                 help_pane::LIST => {}
-                id => on_command(hwnd, id),
+                id => {
+                    if w & REPLICA_COMMAND == 0 {
+                        record_main_click(id);
+                    }
+                    on_command(hwnd, id);
+                }
             }
             0
         }
         WM_TIMER if w == TICK => {
-            with_app(App::tick);
+            tick();
             0
         }
         WM_TIMER if w == SPIN => {
@@ -971,11 +1335,32 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             });
             0
         }
+        WM_QUERYENDSESSION => {
+            with_app(|app| {
+                app.shutdown_pending = true;
+                app.render();
+            });
+            1
+        }
+        WM_ENDSESSION => {
+            with_app(|app| {
+                app.shutdown_pending = false;
+                if let Some(reason) = remote::windows_end_reason(w != 0, l as u32) {
+                    app.end(reason);
+                    if let Some(remote) = &app.remote {
+                        remote.wait_for_bye();
+                    }
+                } else {
+                    app.render();
+                }
+            });
+            0
+        }
         WM_CLOSE => {
             // First close stops the session and saves; the window stays until the report exists.
             let close = with_app(|app| {
                 if !app.session.is_ended() {
-                    app.end(EndReason::Stopped);
+                    app.end(EndReason::Closed);
                     app.render();
                     false
                 } else {
@@ -1011,11 +1396,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             APP.with(|cell| {
                 if let Ok(mut slot) = cell.try_borrow_mut() {
                     if let Some(mut app) = slot.take() {
-                        app.end(EndReason::Stopped);
-                        if let Some(mut remote) = app.remote.take() {
-                            if let Some(worker) = remote.worker.take() {
-                                let _ = worker.join();
-                            }
+                        app.end(EndReason::Closed);
+                        if let Some(remote) = app.remote.take() {
+                            remote.wait_for_bye();
                         }
                         if let Some(running) = app.running.take() {
                             let _ = running.result.recv_timeout(Duration::from_secs(2));
@@ -1039,7 +1422,13 @@ pub fn open() -> Option<HWND> {
     let hwnd = create()?;
     // A record that cannot be made leaves the report saying no repair was run, as before.
     let _ = change_record::start_for_this_process();
-    let session = Session::new(Instant::now(), SESSION_TIME, remote::remote_enabled());
+    let remote = remote::remote_enabled();
+    let lifetime = if remote {
+        SESSION_LIFETIME
+    } else {
+        SESSION_TIME
+    };
+    let session = Session::new(Instant::now(), lifetime, remote);
     start(hwnd, session, Saved::NotStarted, start_update_check());
     Some(hwnd)
 }
@@ -1050,6 +1439,37 @@ pub fn open() -> Option<HWND> {
 pub fn open_finished(session: Session, report: PathBuf) -> Option<HWND> {
     let hwnd = create()?;
     start(hwnd, session, Saved::Done(report), Update::Off);
+    Some(hwnd)
+}
+
+#[cfg(debug_assertions)]
+pub enum SupportPreview<'a> {
+    Busy(&'a str),
+    Connected,
+}
+
+#[cfg(debug_assertions)]
+pub fn open_support_preview(session: Session, preview: SupportPreview<'_>) -> Option<HWND> {
+    let hwnd = create()?;
+    start(hwnd, session, Saved::NotStarted, Update::Off);
+    with_app(|app| {
+        match preview {
+            SupportPreview::Busy(words) => app.link = Link::Busy(words.into()),
+            SupportPreview::Connected => {
+                app.link = Link::Paired;
+                app.keep_awake = true;
+                app.console_access = ConsoleAccess::Open;
+            }
+        }
+        ui::set_text(
+            app.controls.footer,
+            &format!(
+                "Version {}  ·  Support session with your technician",
+                env!("CARGO_PKG_VERSION")
+            ),
+        );
+        app.render();
+    });
     Some(hwnd)
 }
 
@@ -1069,7 +1489,7 @@ fn create() -> Option<HWND> {
         lpszMenuName: std::ptr::null(),
         lpszClassName: name.as_ptr(),
     };
-    if unsafe { RegisterClassW(&class) } == 0 {
+    if unsafe { RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS } {
         return None;
     }
     let hwnd = unsafe {
@@ -1131,6 +1551,7 @@ fn start(hwnd: HWND, session: Session, saved: Saved, update: Update) {
         progress: ui::text(hwnd, Kind::Progress, Tone::Neutral, false, ""),
         rows,
         message: ui::text(hwnd, Kind::Muted, Tone::Neutral, false, ""),
+        indicators: ui::text(hwnd, Kind::Body, Tone::Neutral, false, ""),
         footer: ui::text(hwnd, Kind::Caption, Tone::Neutral, false, &footer),
         buttons: ACTIONS
             .iter()
@@ -1150,7 +1571,13 @@ fn start(hwnd: HWND, session: Session, saved: Saved, update: Update) {
             running: None,
             saved,
             remote: None,
+            main_view: ViewSlot::default(),
+            hardware_view: ViewSlot::default(),
+            hardware_window: None,
             link: Link::Off,
+            keep_awake: false,
+            console_access: ConsoleAccess::Unavailable,
+            shutdown_pending: false,
             activity: String::new(),
             notice: None,
             update,
@@ -1159,7 +1586,7 @@ fn start(hwnd: HWND, session: Session, saved: Saved, update: Update) {
             recorded: 0,
         })
     });
-    with_app(App::tick);
+    tick();
     // Centre on the monitor under the cursor once the DPI-correct size is known.
     let mut frame = RECT {
         left: 0,
@@ -1190,6 +1617,44 @@ fn start(hwnd: HWND, session: Session, saved: Saved, update: Update) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t11_busy_words_and_connected_indicators_fit_at_96_and_144_dpi() {
+        let words = "anchor meadow lantern pebble violet";
+        let busy = busy_subtitle(words);
+        assert_eq!(busy.lines().last(), Some(words));
+        assert_eq!(words.split_whitespace().count(), 5);
+        let indicators = support_indicators(&view::RemoteStatus {
+            link: view::LinkStatus::Paired,
+            operator: None,
+            keep_awake: true,
+            console_open: true,
+        });
+        let hwnd = std::ptr::null_mut();
+        for dpi in [96, 144] {
+            let fonts = ui::fonts(dpi);
+            let layout = ui_layout::main_layout_with_status(dpi, 13, 2, 2, 2);
+            let title = layout.title.x + ui::text_width(hwnd, fonts.title, "Diagnostic Tool");
+            let badge = ui::text_width(hwnd, fonts.caption, BUSY_BADGE) + scale(dpi, 34);
+            assert!(
+                title + scale(dpi, 8) <= layout.badge_right - badge,
+                "busy badge must fit at {dpi} DPI"
+            );
+            assert!(
+                ui::text_height(hwnd, fonts.body, &busy, layout.subtitle.w) <= layout.subtitle.h
+            );
+            assert!(
+                ui::text_height(hwnd, fonts.body, &indicators, layout.indicators.w)
+                    <= layout.indicators.h
+            );
+            for line in busy.lines().chain(indicators.lines()) {
+                assert!(
+                    ui::text_width(hwnd, fonts.body, line) <= layout.subtitle.w,
+                    "{line} must fit at {dpi} DPI"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_report_that_will_not_open_says_why() {

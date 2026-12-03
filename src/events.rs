@@ -2,17 +2,17 @@
 //! API, groups events by log, source and event id, hides kinds listed in the noise
 //! table and ranks the rest by known significance and recency. The survey's "Recent
 //! system events" check and follow-up queries (`toolkit events`) use the same engine.
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_ACCESS_DENIED, ERROR_EVT_CHANNEL_NOT_FOUND, ERROR_EVT_INVALID_QUERY,
     ERROR_EVT_UNRESOLVED_PARAMETER_INSERT, ERROR_EVT_UNRESOLVED_VALUE_INSERT,
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT,
+    ERROR_INSUFFICIENT_BUFFER,
 };
 use windows_sys::Win32::System::EventLog::{
-    EvtClose, EvtCreateRenderContext, EvtFormatMessage, EvtFormatMessageEvent, EvtNext,
+    EvtCancel, EvtClose, EvtCreateRenderContext, EvtFormatMessage, EvtFormatMessageEvent, EvtNext,
     EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection, EvtRender,
     EvtRenderContextSystem, EvtRenderContextValues, EvtRenderEventValues, EvtSystemEventID,
     EvtSystemLevel, EvtSystemProviderName, EvtSystemTimeCreated, EvtVarTypeByte,
@@ -24,6 +24,10 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::checks::{Finding, Grade, Outcome};
 use crate::clock;
+
+pub(crate) mod clock_steps;
+mod query_read;
+use query_read::{next, with_canceller, ReadOutcome};
 
 /// Raised whenever a noise rule is added, changed or removed; the report names it.
 pub const NOISE_VERSION: u32 = 1;
@@ -384,6 +388,15 @@ impl Query {
             messages: false,
         }
     }
+
+    pub(crate) fn distinct_logs(&self) -> impl Iterator<Item = &str> {
+        let mut seen = HashSet::new();
+        // Validated channel names are ASCII, so the fold matches Windows for these names.
+        self.logs
+            .iter()
+            .map(String::as_str)
+            .filter(move |log| seen.insert(log.to_ascii_lowercase()))
+    }
 }
 
 pub const MAX_SINCE: Duration = Duration::from_secs(3600 * 24 * 365);
@@ -462,6 +475,7 @@ pub struct LogRead {
 pub enum Limit {
     Count,
     Time,
+    Cancelled,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -591,7 +605,8 @@ fn describe(code: u32) -> String {
 }
 
 /// Reads the query's logs, newest first, within the deadline. A log that cannot be read
-/// is reported as unavailable in the summary; cancellation ends the whole read.
+/// is reported as unavailable in the summary. Cancellation ends the read with the
+/// events collected and a cancelled limit on the interrupted log.
 pub fn read(
     query: &Query,
     deadline: Instant,
@@ -686,7 +701,7 @@ fn read_with(
         Some(data_context(names)?)
     };
     let mut reader = Reader {
-        filter,
+        filter: &filter,
         limit: query.per_log_limit,
         context,
         data,
@@ -698,18 +713,27 @@ fn read_with(
     };
     let mut events = Vec::new();
     let mut reads = Vec::new();
-    for log in &query.logs {
-        reads.push(read_log(log, &mut reader, &mut events)?);
+    for log in query.distinct_logs() {
+        let read = read_log(log, &mut reader, &mut events, evt_next, evt_cancel);
+        let cancelled = read.limit == Some(Limit::Cancelled);
+        reads.push(read);
+        if cancelled {
+            break;
+        }
     }
     Ok((events, reads))
 }
 
 /// A render context for the named `Event/EventData/Data` values.
 fn data_context(names: &[&str]) -> Result<DataContext, ReadError> {
-    let paths: Vec<Vec<u16>> = names
+    let paths = names
         .iter()
         .map(|name| wide(&format!("Event/EventData/Data[@Name='{name}']")))
         .collect();
+    value_context(paths).map(|handle| DataContext { handle })
+}
+
+fn value_context(paths: Vec<Vec<u16>>) -> Result<Handle, ReadError> {
     let pointers: Vec<*const u16> = paths.iter().map(|path| path.as_ptr()).collect();
     // SAFETY: every pointer is a NUL-terminated string in `paths`, which outlives the call.
     let handle = Handle(unsafe {
@@ -723,7 +747,7 @@ fn data_context(names: &[&str]) -> Result<DataContext, ReadError> {
         // SAFETY: reads this thread's last error right after the failed call.
         return Err(ReadError::Unavailable(describe(unsafe { GetLastError() })));
     }
-    Ok(DataContext { handle })
+    Ok(handle)
 }
 
 struct DataContext {
@@ -732,7 +756,7 @@ struct DataContext {
 
 /// What reading each log of one query shares.
 struct Reader<'a> {
-    filter: String,
+    filter: &'a str,
     limit: usize,
     context: Handle,
     deadline: Instant,
@@ -781,34 +805,36 @@ fn open(log: &str, filter: &str) -> Result<Handle, String> {
     Ok(Handle(results))
 }
 
-/// The next batch of event handles, empty at the end of the results.
-fn next(results: &Handle, want: usize) -> Result<Vec<Handle>, String> {
-    let mut raw = [0isize; 64];
+const EVT_NEXT_BATCH_SIZE: usize = 64;
+
+fn evt_next(results: &Handle, want: usize, wait_ms: u32) -> Result<Vec<Handle>, u32> {
+    let mut raw = [0isize; EVT_NEXT_BATCH_SIZE];
     let want = want.min(raw.len()) as u32;
-    loop {
-        let mut returned = 0u32;
-        // SAFETY: `raw` holds at least `want` handles and `returned` is a valid out pointer.
-        let ok = unsafe { EvtNext(results.0, want, raw.as_mut_ptr(), 1000, 0, &mut returned) };
-        if ok != 0 {
-            return Ok(raw[..returned as usize]
-                .iter()
-                .map(|&h| Handle(h))
-                .collect());
-        }
-        // SAFETY: as above.
-        match unsafe { GetLastError() } {
-            ERROR_NO_MORE_ITEMS => return Ok(Vec::new()),
-            ERROR_TIMEOUT => continue,
-            code => return Err(describe(code)),
-        }
+    let mut returned = 0u32;
+    // SAFETY: `raw` holds at least `want` handles and `returned` is a valid out pointer.
+    let ok = unsafe { EvtNext(results.0, want, raw.as_mut_ptr(), wait_ms, 0, &mut returned) };
+    if ok != 0 {
+        return Ok(raw[..returned as usize]
+            .iter()
+            .map(|&h| Handle(h))
+            .collect());
     }
+    // SAFETY: reads this thread's last error right after the failed call.
+    Err(unsafe { GetLastError() })
+}
+
+fn evt_cancel(results: EVT_HANDLE) {
+    // SAFETY: the query owner keeps the handle open until the watcher joins.
+    unsafe { EvtCancel(results) };
 }
 
 fn read_log(
     log: &str,
     reader: &mut Reader,
     events: &mut Vec<WithData>,
-) -> Result<LogRead, ReadError> {
+    mut call: impl FnMut(&Handle, usize, u32) -> Result<Vec<Handle>, u32>,
+    cancel: impl Fn(EVT_HANDLE) + Send,
+) -> LogRead {
     let mut read = LogRead {
         log: log.into(),
         events: 0,
@@ -816,60 +842,54 @@ fn read_log(
         limit: None,
         unavailable: None,
     };
-    let results = match open(log, &reader.filter) {
-        Ok(results) => results,
-        Err(reason) => {
-            read.unavailable = Some(reason);
-            return Ok(read);
-        }
-    };
-    let mut buffer = vec![0u64; 512];
-    loop {
-        if reader.cancelled.load(Ordering::Relaxed) {
-            return Err(ReadError::Cancelled);
-        }
-        if Instant::now() >= reader.deadline {
-            read.limit = Some(Limit::Time);
-            break;
-        }
-        let taken = read.events + read.unreadable;
-        if taken >= reader.limit {
-            read.limit = Some(Limit::Count);
-            break;
-        }
-        let batch = match next(&results, reader.limit - taken) {
-            Ok(batch) if batch.is_empty() => break,
-            Ok(batch) => batch,
-            Err(reason) => {
-                read.unavailable = Some(reason);
-                break;
-            }
-        };
-        for handle in &batch {
-            match render(&reader.context, handle, &mut buffer) {
-                Some((provider, id, level, time)) => {
-                    let message = reader.message(&provider, handle);
-                    let data = reader.data.as_ref().map_or_else(Vec::new, |context| {
-                        render_data(&context.handle, handle, &mut buffer)
-                    });
-                    events.push((
-                        Event {
-                            log: log.into(),
-                            provider,
-                            id,
-                            level,
-                            time,
-                            message,
-                        },
-                        data,
-                    ));
-                    read.events += 1;
+    let filter = reader.filter;
+    let finished = with_canceller(
+        reader.deadline,
+        reader.cancelled,
+        || open(log, filter),
+        cancel,
+        |results, stop| {
+            let mut buffer = vec![0u64; 512];
+            loop {
+                let taken = read.events + read.unreadable;
+                let batch = next(results, reader.limit.saturating_sub(taken), stop, &mut call)?;
+                if batch.is_empty() {
+                    return Ok(());
                 }
-                None => read.unreadable += 1,
+                for handle in &batch {
+                    match render(&reader.context, handle, &mut buffer) {
+                        Some((provider, id, level, time)) => {
+                            let message = reader.message(&provider, handle);
+                            let data = reader.data.as_ref().map_or_else(Vec::new, |context| {
+                                render_data(&context.handle, handle, &mut buffer)
+                            });
+                            events.push((
+                                Event {
+                                    log: log.into(),
+                                    provider,
+                                    id,
+                                    level,
+                                    time,
+                                    message,
+                                },
+                                data,
+                            ));
+                            read.events += 1;
+                        }
+                        None => read.unreadable += 1,
+                    }
+                }
             }
-        }
+        },
+    );
+    match finished.outcome {
+        ReadOutcome::Complete => {}
+        ReadOutcome::Count => read.limit = Some(Limit::Count),
+        ReadOutcome::Time => read.limit = Some(Limit::Time),
+        ReadOutcome::Cancelled => read.limit = Some(Limit::Cancelled),
+        ReadOutcome::Unavailable(reason) => read.unavailable = Some(reason),
     }
-    Ok(read)
+    read
 }
 
 /// Renders an event's values into `buffer`, growing it once if needed. Returns the number
@@ -996,15 +1016,22 @@ pub fn from_filetime(value: u64) -> SystemTime {
         )
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Excerpt {
+    pub text: Option<String>,
+    pub limit: Option<Limit>,
+}
+
 /// The newest event of one kind, its message formatted by its source and redacted, at
-/// most `EXCERPT_CHARS` characters. `Ok(None)` means no such event in the time range.
+/// most `EXCERPT_CHARS` characters. An empty excerpt means no event in the time range.
 pub fn excerpt(
     log: &str,
     provider: &str,
     id: u32,
     since: Duration,
+    deadline: Instant,
     cancelled: &AtomicBool,
-) -> Result<Option<String>, ReadError> {
+) -> Result<Excerpt, ReadError> {
     if !plain_name(log, true) {
         return Err(ReadError::Invalid(format!("not a log name: {log}")));
     }
@@ -1020,27 +1047,57 @@ pub fn excerpt(
     })
     .map_err(ReadError::Invalid)?;
     let _background = Background::enter();
-    let results = open(log, &filter).map_err(ReadError::Unavailable)?;
-    if cancelled.load(Ordering::Relaxed) {
-        return Err(ReadError::Cancelled);
-    }
-    let batch = next(&results, 1).map_err(ReadError::Unavailable)?;
-    let Some(event) = batch.first() else {
-        return Ok(None);
+    read_excerpt(
+        || open(log, &filter),
+        deadline,
+        cancelled,
+        evt_next,
+        evt_cancel,
+        |event| format_excerpt(provider, event),
+    )
+}
+
+fn read_excerpt(
+    open: impl FnOnce() -> Result<Handle, String>,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+    call: impl FnMut(&Handle, usize, u32) -> Result<Vec<Handle>, u32>,
+    cancel: impl Fn(EVT_HANDLE) + Send,
+    format: impl FnOnce(&Handle) -> Result<String, String>,
+) -> Result<Excerpt, ReadError> {
+    let finished = with_canceller(deadline, cancelled, open, cancel, |results, stop| {
+        let event = next(results, 1, stop, call)?.into_iter().next();
+        event.as_ref().map(format).transpose()
+    });
+    let limit = match finished.outcome {
+        ReadOutcome::Complete => None,
+        ReadOutcome::Time if finished.value.is_some() => Some(Limit::Time),
+        ReadOutcome::Time => {
+            return Err(ReadError::Unavailable(
+                "the event log read reached the time limit".into(),
+            ));
+        }
+        ReadOutcome::Cancelled => return Err(ReadError::Cancelled),
+        ReadOutcome::Unavailable(error) => return Err(ReadError::Unavailable(error)),
+        ReadOutcome::Count => unreachable!("the excerpt requests one event"),
     };
+    Ok(Excerpt {
+        text: finished.value,
+        limit,
+    })
+}
+
+fn format_excerpt(provider: &str, event: &Handle) -> Result<String, String> {
     let name = wide(provider);
     // SAFETY: the name is NUL-terminated; a null log path and locale 0 use the defaults.
     let publisher =
         Handle(unsafe { EvtOpenPublisherMetadata(0, name.as_ptr(), std::ptr::null(), 0, 0) });
     if publisher.0 == 0 {
-        return Err(ReadError::Unavailable(
-            "this source has no message text registered on this PC".into(),
-        ));
+        return Err("this source has no message text registered on this PC".into());
     }
-    let text = format_message(&publisher, event).ok_or_else(|| {
-        ReadError::Unavailable("the source's message text could not be formatted".into())
-    })?;
-    Ok(Some(redact(&text, &local_names())))
+    let text = format_message(&publisher, event)
+        .ok_or_else(|| "the source's message text could not be formatted".to_string())?;
+    Ok(redact(&text, &local_names()))
 }
 
 fn format_message(publisher: &Handle, event: &Handle) -> Option<String> {
@@ -1254,6 +1311,9 @@ pub fn survey(cancelled: &AtomicBool, deadline: Instant) -> Outcome {
 }
 
 pub fn survey_outcome(query: &Query, summary: &Summary) -> Outcome {
+    if read_cancelled(&summary.reads) {
+        return Outcome::Stopped;
+    }
     if let Some(reasons) = all_unavailable(&summary.reads) {
         return Outcome::Unavailable(reasons);
     }
@@ -1400,6 +1460,12 @@ fn read_failure(error: ReadError) -> Outcome {
     }
 }
 
+pub(crate) fn read_cancelled(reads: &[LogRead]) -> bool {
+    reads
+        .iter()
+        .any(|read| read.limit == Some(Limit::Cancelled))
+}
+
 /// How each log of a read ended, one line each.
 fn read_lines(reads: &[LogRead]) -> Vec<String> {
     let mut lines = Vec::new();
@@ -1412,6 +1478,10 @@ fn read_lines(reads: &[LogRead]) -> Vec<String> {
             ),
             (None, Some(Limit::Time)) => format!(
                 "{}: {} events read before the time limit; older ones were not.",
+                read.log, read.events
+            ),
+            (None, Some(Limit::Cancelled)) => format!(
+                "{}: {} events read before cancellation.",
                 read.log, read.events
             ),
             (None, None) => format!("{}: {} events read.", read.log, read.events),
@@ -1638,6 +1708,7 @@ const CRASH_DATA: [&str; 3] = ["AppName", "ModuleName", "ExceptionCode"];
 /// The "App crashes" check.
 pub fn app_crashes(cancelled: &AtomicBool, deadline: Instant) -> Outcome {
     match read_events_with_data(&crash_query(), &CRASH_DATA, deadline, cancelled) {
+        Ok((_, reads)) if read_cancelled(&reads) => Outcome::Stopped,
         Ok((events, reads)) => crashes_outcome(&events, &reads, SystemTime::now(), &local_names()),
         Err(error) => read_failure(error),
     }
@@ -1773,6 +1844,7 @@ const SERVICE_DATA: [&str; 2] = ["param1", "param2"];
 /// The "Service failures" check.
 pub fn service_failures(cancelled: &AtomicBool, deadline: Instant) -> Outcome {
     match read_events_with_data(&service_query(), &SERVICE_DATA, deadline, cancelled) {
+        Ok((_, reads)) if read_cancelled(&reads) => Outcome::Stopped,
         Ok((events, reads)) => services_outcome(&events, &reads, SystemTime::now(), &local_names()),
         Err(error) => read_failure(error),
     }
@@ -1946,6 +2018,7 @@ pub fn hardware_events(cancelled: &AtomicBool, deadline: Instant) -> Outcome {
     let mut reads = Vec::new();
     for category in HARDWARE {
         match read_events(&hardware_query(category), deadline, cancelled) {
+            Ok((_, logs)) if read_cancelled(&logs) => return Outcome::Stopped,
             Ok((events, mut logs)) => {
                 let Some(read) = logs.pop() else {
                     return Outcome::Unavailable("the event log returned no read".into());
@@ -2084,6 +2157,8 @@ pub fn hardware_outcome(reads: &[CategoryRead], now: SystemTime) -> Outcome {
                     match limit {
                         Limit::Count => format!("newest {} events read", data.events),
                         Limit::Time => format!("{} events read before the time limit", data.events),
+                        Limit::Cancelled =>
+                            format!("{} events read before cancellation", data.events),
                     }
                 ));
             }
@@ -2165,10 +2240,11 @@ fn kind_briefs() -> Vec<String> {
 /// The report text for a summary: scope, the first `listed` groups, what was left out
 /// or hidden, and how each log was read.
 pub fn report_lines(query: &Query, summary: &Summary, listed: usize) -> Vec<String> {
+    let logs: Vec<_> = query.distinct_logs().collect();
     let mut lines = vec![format!(
         "{} {}; {} events from the past {}, ranked by known significance and recency.",
-        query.logs.join(" and "),
-        plural(query.logs.len(), "log", "logs"),
+        logs.join(" and "),
+        plural(logs.len(), "log", "logs"),
         level_list(&query.levels),
         span(query.since),
     )];
@@ -2263,6 +2339,10 @@ fn plural(count: usize, one: &'static str, many: &'static str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    use std::thread;
+    use windows_sys::Win32::Foundation::{ERROR_CANCELLED, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT};
 
     const NOW: u64 = 1_793_000_000;
 
@@ -2293,6 +2373,377 @@ mod tests {
 
     fn now() -> SystemTime {
         at(0)
+    }
+
+    fn reader_for_next(deadline: Instant, cancelled: &AtomicBool) -> Reader<'_> {
+        Reader {
+            filter: "*",
+            limit: 64,
+            context: Handle(0),
+            deadline,
+            cancelled,
+            data: None,
+            publishers: None,
+            names: Vec::new(),
+            message_chars: 0,
+        }
+    }
+
+    const SLICE: Duration = Duration::from_millis(100);
+
+    #[test]
+    fn excerpt_keeps_the_event_and_watchdog_time_limit() {
+        let (cancel, cancelled_query) = mpsc::channel();
+        let found = read_excerpt(
+            || Ok(Handle(0)),
+            Instant::now() + Duration::from_millis(500),
+            &AtomicBool::new(false),
+            |_, _, _| {
+                cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Ok(vec![Handle(0)])
+            },
+            |handle| cancel.send(handle).unwrap(),
+            |_| Ok("event text".into()),
+        )
+        .unwrap();
+        assert_eq!(found.text.as_deref(), Some("event text"));
+        assert_eq!(
+            found.limit,
+            Some(Limit::Time),
+            "the excerpt lost the watchdog's time limit"
+        );
+    }
+
+    #[test]
+    fn excerpt_keeps_the_watchdog_time_error_after_end_of_log() {
+        let (cancel, cancelled_query) = mpsc::channel();
+        let found = read_excerpt(
+            || Ok(Handle(0)),
+            Instant::now() + Duration::from_millis(500),
+            &AtomicBool::new(false),
+            |_, _, _| {
+                cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Err(ERROR_NO_MORE_ITEMS)
+            },
+            |handle| cancel.send(handle).unwrap(),
+            |_| unreachable!("there was no event to format"),
+        );
+        assert_eq!(
+            found,
+            Err(ReadError::Unavailable(
+                "the event log read reached the time limit".into()
+            )),
+            "end of log overwrote the watchdog's time limit"
+        );
+    }
+
+    #[test]
+    fn excerpt_reports_cancellation_with_an_event_in_hand() {
+        let cancelled = AtomicBool::new(false);
+        let (cancel, cancelled_query) = mpsc::channel();
+        let formatted = std::cell::Cell::new(false);
+        let found = read_excerpt(
+            || Ok(Handle(0)),
+            Instant::now() + Duration::from_secs(10),
+            &cancelled,
+            |_, _, _| {
+                cancelled.store(true, Ordering::Relaxed);
+                cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Ok(vec![Handle(0)])
+            },
+            |handle| cancel.send(handle).unwrap(),
+            |_| {
+                formatted.set(true);
+                Ok("event text".into())
+            },
+        );
+        assert!(formatted.get(), "the returned event was not formatted");
+        assert_eq!(
+            found,
+            Err(ReadError::Cancelled),
+            "the excerpt lost cancellation"
+        );
+    }
+
+    #[test]
+    fn excerpt_reader_first_completes_without_cancelling() {
+        struct WaitForWatchdog(mpsc::Receiver<EVT_HANDLE>);
+
+        impl Drop for WaitForWatchdog {
+            fn drop(&mut self) {
+                assert_eq!(
+                    self.0.recv_timeout(Duration::from_secs(2)),
+                    Err(mpsc::RecvTimeoutError::Disconnected),
+                    "EvtCancel ran after the excerpt reader completed"
+                );
+            }
+        }
+
+        let (cancel, cancelled_query) = mpsc::channel();
+        let watchdog = WaitForWatchdog(cancelled_query);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let found = read_excerpt(
+            || Ok(Handle(0)),
+            deadline,
+            &AtomicBool::new(false),
+            move |_, _, _| {
+                // Drop waits for the watchdog after next handles the end of the log.
+                let _watchdog = &watchdog;
+                Err(ERROR_NO_MORE_ITEMS)
+            },
+            move |handle| cancel.send(handle).unwrap(),
+            |_| unreachable!("there was no event to format"),
+        );
+        assert!(Instant::now() >= deadline);
+        assert_eq!(
+            found,
+            Ok(Excerpt {
+                text: None,
+                limit: None
+            })
+        );
+    }
+
+    #[test]
+    fn event_deadline_wins_before_end_of_log() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut reader = reader_for_next(deadline, &cancelled);
+        let (cancel, cancelled_query) = mpsc::channel();
+        let read = read_log(
+            "System",
+            &mut reader,
+            &mut Vec::new(),
+            |results, _, _| {
+                let handle = cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                assert_eq!(handle, results.0);
+                Err(ERROR_NO_MORE_ITEMS)
+            },
+            |handle| cancel.send(handle).unwrap(),
+        );
+        assert_eq!(
+            read.limit,
+            Some(Limit::Time),
+            "end of log overwrote the watchdog's time limit"
+        );
+        assert_eq!(read.unavailable, None);
+    }
+
+    #[test]
+    fn event_deadline_loses_after_end_of_log() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (cancel, cancelled_query) = mpsc::channel();
+        let finished = with_canceller(
+            deadline,
+            &cancelled,
+            || Ok(Handle(0)),
+            move |handle| cancel.send(handle).unwrap(),
+            |results, stop| {
+                let batch = next(results, 1, stop, |_, _, _| Err(ERROR_NO_MORE_ITEMS));
+                assert!(Instant::now() < deadline, "end of log arrived too late");
+                // Keep the reader active past the deadline so the watcher has to arbitrate.
+                let result = cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect_err("EvtCancel ran after the reader completed");
+                assert_eq!(result, mpsc::RecvTimeoutError::Disconnected);
+                assert!(Instant::now() >= deadline);
+                batch
+            },
+        );
+        assert!(finished.value.is_empty());
+        assert_eq!(finished.outcome, ReadOutcome::Complete);
+    }
+
+    #[test]
+    fn event_deadline_keeps_the_full_returned_batch() {
+        let cancelled = AtomicBool::new(false);
+        // SAFETY: the system context takes no value paths.
+        let context =
+            Handle(unsafe { EvtCreateRenderContext(0, std::ptr::null(), EvtRenderContextSystem) });
+        assert_ne!(context.0, 0);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut reader = reader_for_next(deadline, &cancelled);
+        reader.context = context;
+        let (cancel, cancelled_query) = mpsc::channel();
+        let mut events = Vec::new();
+        let read = read_log(
+            "System",
+            &mut reader,
+            &mut events,
+            |results, _, wait_ms| {
+                let batch = evt_next(results, 3, wait_ms).unwrap();
+                assert_eq!(batch.len(), 3);
+                assert!(Instant::now() < deadline, "the batch arrived too late");
+                // Delay delivery to the reader after the native call returned its handles.
+                cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                Ok(batch)
+            },
+            |handle| cancel.send(handle).unwrap(),
+        );
+        assert_eq!(read.limit, Some(Limit::Time));
+        assert_eq!(read.unavailable, None);
+        assert_eq!(read.unreadable, 0);
+        assert_eq!(
+            read.events, 3,
+            "the returned batch was not rendered in full"
+        );
+        assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn event_deadline_bounds_a_blocked_read_and_keeps_events() {
+        let cancelled = AtomicBool::new(false);
+        let collected = vec![(event("Application", "test", 1, 2, 0), Vec::new())];
+        let mut events = collected.clone();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut reader = reader_for_next(deadline, &cancelled);
+        let mut waits = Vec::new();
+        let (cancel, cancelled_query) = mpsc::channel();
+        let read = read_log(
+            "System",
+            &mut reader,
+            &mut events,
+            |results, _, wait_ms| {
+                let wait = Duration::from_millis(u64::from(wait_ms));
+                waits.push(wait);
+                match cancelled_query.recv_timeout(wait) {
+                    Ok(handle) => {
+                        assert_eq!(handle, results.0);
+                        Err(ERROR_CANCELLED)
+                    }
+                    Err(_) => Err(ERROR_TIMEOUT),
+                }
+            },
+            |handle| cancel.send(handle).unwrap(),
+        );
+        // Elapsed time at return holds scheduling delay; the bound is the fixed slice below.
+        assert_eq!(read.limit, Some(Limit::Time));
+        assert_eq!(read.unavailable, None);
+        assert_eq!(events, collected);
+        assert!(
+            !waits.is_empty() && waits.iter().all(|&wait| wait == SLICE),
+            "EvtNext must use a fixed 100 ms slice, got {waits:?}"
+        );
+    }
+
+    #[test]
+    fn event_deadline_cancel_wakes_a_blocked_read_once() {
+        let cancelled = AtomicBool::new(false);
+        let mut reader = reader_for_next(Instant::now() + Duration::from_secs(10), &cancelled);
+        let (cancel, cancelled_query) = mpsc::channel();
+        let mut requested = None;
+        let mut repeated = false;
+        let read = read_log(
+            "System",
+            &mut reader,
+            &mut Vec::new(),
+            |results, _, _| {
+                assert!(
+                    requested.replace(Instant::now()).is_none(),
+                    "EvtNext was called again after cancellation"
+                );
+                cancelled.store(true, Ordering::Relaxed);
+                let handle = cancelled_query
+                    .recv_timeout(SLICE)
+                    .expect("EvtCancel did not wake EvtNext promptly");
+                assert_eq!(handle, results.0);
+                // Keep the woken call active long enough to catch a repeated cancel.
+                repeated = cancelled_query
+                    .recv_timeout(Duration::from_millis(50))
+                    .is_ok();
+                Err(ERROR_CANCELLED)
+            },
+            |handle| cancel.send(handle).unwrap(),
+        );
+        assert!(
+            requested.unwrap().elapsed() <= SLICE * 2,
+            "cancelled read did not return promptly"
+        );
+        assert_eq!(read.limit, Some(Limit::Cancelled));
+        assert_eq!(read.unavailable, None);
+        assert!(
+            !repeated && cancelled_query.try_recv().is_err(),
+            "EvtCancel was called more than once"
+        );
+    }
+
+    #[test]
+    fn event_deadline_between_reads_leaves_at_most_one_slice() {
+        let cancelled = AtomicBool::new(false);
+        // Long enough that a loaded machine still starts the read before it.
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut reader = reader_for_next(deadline, &cancelled);
+        let mut calls = 0;
+        let mut crossing = None;
+        let read = read_log(
+            "System",
+            &mut reader,
+            &mut Vec::new(),
+            |_, _, wait_ms| {
+                calls += 1;
+                if calls == 2 {
+                    crossing = Some((Instant::now(), wait_ms));
+                    // Delay entry into the second native call and let its timeout do the waking.
+                    thread::sleep((deadline - SLICE / 2).saturating_duration_since(Instant::now()));
+                    thread::sleep(Duration::from_millis(u64::from(wait_ms)));
+                }
+                Err(ERROR_TIMEOUT)
+            },
+            |_| {},
+        );
+        // The bound is the wait granted to the call that crosses the deadline; elapsed
+        // time at return also holds scheduling delay, so it is not asserted.
+        let (entered, wait_ms) = crossing.expect("the second call ran");
+        assert!(
+            entered < deadline,
+            "the crossing call began after the deadline"
+        );
+        assert_eq!(Duration::from_millis(u64::from(wait_ms)), SLICE);
+        assert_eq!(read.limit, Some(Limit::Time));
+        assert_eq!(calls, 2, "EvtNext retried after the deadline outcome");
+    }
+
+    #[test]
+    fn event_deadline_before_native_entry_stops_after_the_call_returns() {
+        let cancelled = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        let mut reader = reader_for_next(deadline, &cancelled);
+        let (cancel, cancelled_query) = mpsc::channel();
+        let mut calls = 0;
+        let read = read_log(
+            "System",
+            &mut reader,
+            &mut Vec::new(),
+            |_, _, _| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(ERROR_TIMEOUT);
+                }
+                cancelled_query
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap();
+                // Model a call that entered after EvtCancel and still returned events.
+                Ok(vec![Handle(0)])
+            },
+            |handle| cancel.send(handle).unwrap(),
+        );
+        assert_eq!(read.limit, Some(Limit::Time));
+        assert_eq!(calls, 2, "EvtNext retried after the deadline outcome");
+        assert_eq!(
+            read.unreadable, 1,
+            "the read did not attempt to render the returned event handle"
+        );
     }
 
     fn found(outcome: Outcome) -> Finding {

@@ -1,0 +1,18 @@
+{
+  "body": {
+    "actor": "agent",
+    "args": [
+      "--days",
+      "30"
+    ],
+    "command": "toolkit.crashes",
+    "exec_id": "22222222222222222222222222222222",
+    "type": "invoke",
+    "valid_for_ms": 9960
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

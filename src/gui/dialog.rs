@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 
 use diagnostics::ui_layout::{grid, scale, Rect};
+use support_wire::view;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
@@ -36,6 +37,41 @@ pub struct Dialog {
     pub decline: Option<String>,
     /// A button that copies every pair to the clipboard, one "key: value" line each.
     pub copy: Option<String>,
+}
+
+pub fn hardware(model: &view::HardwareView) -> Dialog {
+    let caption = |id| {
+        model
+            .buttons
+            .iter()
+            .find(|button| button.action == id)
+            .map(|button| button.caption.to_string())
+    };
+    Dialog {
+        window_title: model.title.to_string(),
+        heading: model.heading.to_string(),
+        intro: model.intro.to_string(),
+        sections: model
+            .sections
+            .iter()
+            .map(|section| Section {
+                heading: section.heading.as_ref().map(ToString::to_string),
+                items: section
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        view::Item::Pair { label, value } => {
+                            Item::Pair(label.to_string(), value.to_string())
+                        }
+                        view::Item::Para { text } => Item::Para(text.to_string()),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        accept: caption("ui.hardware.done").expect("hardware dialog has a Done button"),
+        decline: None,
+        copy: caption("ui.hardware.copy"),
+    }
 }
 
 const ACCEPT: usize = 101;
@@ -96,6 +132,13 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         // Read-only edits ask for their colours here; match the card they sit on.
         WM_CTLCOLORSTATIC => ui::selectable_colors(w as _),
         WM_COMMAND => {
+            if w & crate::app::REPLICA_COMMAND == 0 {
+                match w & 0xFFFF {
+                    ACCEPT => crate::app::record_hardware_click(hwnd, "ui.hardware.done"),
+                    COPY => crate::app::record_hardware_click(hwnd, "ui.hardware.copy"),
+                    _ => {}
+                }
+            }
             match w & 0xFFFF {
                 ACCEPT => RESULT.with(|r| r.set(Some(true))),
                 DECLINE => RESULT.with(|r| r.set(Some(false))),
@@ -383,6 +426,26 @@ pub(crate) fn work_area(owner: HWND) -> RECT {
 
 /// Shows the dialog and returns true for the accept button. The caller holds no state lock.
 pub fn show(owner: HWND, dialog: &Dialog) -> bool {
+    show_tracked(owner, dialog, |_| {})
+}
+
+/// Presses the accept button of a dialog this thread shows, as Enter does.
+#[cfg(feature = "e2e")]
+pub fn press_accept(hwnd: HWND) {
+    unsafe { SendMessageW(hwnd, WM_COMMAND, ACCEPT, 0) };
+}
+
+pub fn hardware_control(hwnd: HWND, action: &str) -> Option<(HWND, usize)> {
+    let id = match action {
+        "ui.hardware.done" => ACCEPT,
+        "ui.hardware.copy" => COPY,
+        _ => return None,
+    };
+    let control = unsafe { GetDlgItem(hwnd, id as i32) };
+    (!control.is_null()).then_some((control, id))
+}
+
+pub fn show_tracked(owner: HWND, dialog: &Dialog, opened: impl FnOnce(HWND)) -> bool {
     RESULT.with(|r| r.set(None));
     if register() == 0 {
         return false;
@@ -507,6 +570,7 @@ pub fn show(owner: HWND, dialog: &Dialog) -> bool {
         // Focus rings appear only once the keyboard is used, as in Windows' own dialogs.
         SendMessageW(hwnd, WM_CHANGEUISTATE, UIS_INITIALIZE as usize, 0);
     }
+    opened(hwnd);
     let mut message: MSG = unsafe { std::mem::zeroed() };
     while RESULT.with(Cell::get).is_none() {
         if unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } <= 0 {
@@ -524,7 +588,8 @@ pub fn show(owner: HWND, dialog: &Dialog) -> bool {
                 }
                 0x0D => {
                     let focused = unsafe { GetDlgCtrlID(GetFocus()) } as usize;
-                    RESULT.with(|r| r.set(Some(focused != DECLINE)));
+                    let id = if focused == DECLINE { DECLINE } else { ACCEPT };
+                    unsafe { SendMessageW(hwnd, WM_COMMAND, id, 0) };
                     continue;
                 }
                 _ => {}

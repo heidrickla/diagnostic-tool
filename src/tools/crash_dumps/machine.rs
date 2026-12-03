@@ -42,6 +42,7 @@ const fn machine(path: &'static str) -> Key {
 }
 
 pub const CRASH_CONTROL: Key = machine(r"SYSTEM\CurrentControlSet\Control\CrashControl");
+pub(crate) const BOOT_DESCRIPTION: Key = machine(r"HARDWARE\DESCRIPTION");
 pub const LOCAL_DUMPS: Key =
     machine(r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps");
 pub const ERROR_REPORTING: Key = machine(r"SOFTWARE\Microsoft\Windows\Windows Error Reporting");
@@ -277,6 +278,10 @@ pub trait Machine {
     /// made or removed), or `None` when it does not exist. What tells a key this program
     /// made from one made again since under the same name.
     fn key_stamp(&self, hive: Hive, path: &str) -> Result<Option<u64>, String>;
+    /// The current wall clock as a FILETIME and the uptime in milliseconds.
+    fn clock_sample(&self) -> Result<(u64, u64), String>;
+    /// The sum of absolute clock steps in FILETIME ticks from this boot's System log.
+    fn clock_step_total(&self, boot_stamp: u64) -> Result<u64, String>;
     /// Expands environment variables in this process's environment.
     fn expand(&self, text: &str) -> Result<String, String>;
     fn memory(&self) -> Result<Memory, String>;

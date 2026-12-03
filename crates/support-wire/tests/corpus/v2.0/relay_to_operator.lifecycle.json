@@ -1,0 +1,16 @@
+{
+  "body": {
+    "at_ms": 1794000000000,
+    "lifecycle": {
+      "since_ms": 1793999400000,
+      "state": "lost"
+    },
+    "session_id": "11111111111111111111111111111111",
+    "type": "lifecycle"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

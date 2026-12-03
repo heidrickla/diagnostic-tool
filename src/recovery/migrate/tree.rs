@@ -380,11 +380,11 @@ impl Tree for NtfsTree {
         }))
     }
 
-    fn times(&mut self, path: &Path) -> Times {
+    fn times(&mut self, path: &Path) -> Result<Times, String> {
         self.find(path)
             .and_then(|no| self.nodes.get(&no))
             .map(|n| n.times)
-            .unwrap_or_default()
+            .ok_or_else(|| format!("{} has no file record", path.display()))
     }
 
     /// Whether the volume's records of the file at `path` are damaged: its map has holes, or
@@ -591,7 +591,7 @@ mod tests {
         assert_eq!(&buf[..1000], &disk[1024..2024]);
         assert!(buf[1000..].iter().all(|b| *b == 0));
         let times = tree.times(&PathBuf::from(r"\Users\Ann\Notes.txt"));
-        assert!(times.modified.is_some());
+        assert!(times.unwrap().modified.is_some());
         tree.keep(&[Path::new(r"\Users\Ann\OneDrive")]);
         assert!(tree.list(Path::new(r"\Users\Ann\OneDrive")).is_ok());
         assert_eq!(

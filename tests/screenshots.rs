@@ -7,8 +7,11 @@ use std::process::Command;
 
 /// Each picture with its pixel width and, where the window's height does not follow its
 /// content, its pixel height.
-const EXPECTED: [(&str, u32, Option<u32>); 12] = [
+const EXPECTED: [(&str, u32, Option<u32>); 15] = [
     ("start", 720, None),
+    ("support-start", 720, None),
+    ("support-busy", 840, None),
+    ("support-connected", 840, None),
     ("main", 840, None),
     ("hardware", 720, None),
     ("drive-space", 960, Some(960)),
@@ -71,7 +74,10 @@ fn the_screenshot_mode_writes_every_window_as_a_png_of_its_size() {
         .map(|(name, ..)| format!("{name}.png"))
         .collect();
     names.sort();
-    assert_eq!(written, names);
+    assert_eq!(
+        written, names,
+        "screenshot mode must capture the consent, busy and connected support screens"
+    );
     for (name, width, height) in EXPECTED {
         let path = folder.0.join(format!("{name}.png"));
         let (w, h) = png_size(&path);
@@ -83,4 +89,55 @@ fn the_screenshot_mode_writes_every_window_as_a_png_of_its_size() {
         let bytes = std::fs::metadata(&path).unwrap().len();
         assert!(bytes < MOST_BYTES, "{name}.png is {bytes} bytes");
     }
+}
+
+#[test]
+fn the_screenshot_mode_names_a_usb_topology_read_before_it_touches_the_pc() {
+    let folder = Folder(
+        std::env::temp_dir().join(format!("diagnostic-tool-usb-guard-{}", std::process::id())),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_DiagnosticTool"))
+        .arg("--screenshots")
+        .arg(&folder.0)
+        .arg("--probe-usb-port")
+        .output()
+        .expect("DiagnosticTool.exe starts");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("the USB device tree and hub ports"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !folder.0.exists(),
+        "the guard ran after screenshot output started"
+    );
+}
+
+#[test]
+fn t10_screenshot_mode_rejects_the_pc_monitor_before_any_live_read() {
+    let folder = Folder(std::env::temp_dir().join(format!(
+        "diagnostic-tool-monitor-guard-{}",
+        std::process::id()
+    )));
+    let output = Command::new(env!("CARGO_BIN_EXE_DiagnosticTool"))
+        .arg("--screenshots")
+        .arg(&folder.0)
+        .arg("--probe-support-monitor")
+        .output()
+        .expect("DiagnosticTool.exe starts");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the PC monitor must reach the live-reading guard"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("the support performance counters"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !folder.0.exists(),
+        "the monitor guard ran after screenshot output started"
+    );
 }

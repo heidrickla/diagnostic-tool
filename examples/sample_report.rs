@@ -247,6 +247,7 @@ fn main() {
         version: env!("CARGO_PKG_VERSION"),
         connection: "Synthetic example; nothing was read from this computer.",
         repair: "No repair was run in this session.",
+        actions: &Default::default(),
         details: None,
     };
     let path = save_pdf_in(folder, &report).expect("sample PDF generation");

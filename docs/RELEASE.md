@@ -26,12 +26,14 @@ A release is one file, `DiagnosticTool-<version>.exe`, built on Windows from a c
 | Step | Command |
 |---|---|
 | 1. Set the version | `version` in `Cargo.toml`; the VERSIONINFO resource, file name and build info follow it |
-| 2. Run the gates | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` |
+| 2. Run the gates | `cargo fmt --all --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo clippy --locked --release --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace -- --show-output` |
 | 3. Commit | the tree must be clean for `dist` |
 | 4. Build | `cargo xtask dist` |
 | 5. Confirm reproducibility | `cargo xtask repro` prints the same hash as `dist/SHA256SUMS` |
 | 6. Publish | `dist/DiagnosticTool-<version>.exe` with `dist/SHA256SUMS` |
 | 7. Sign a manifest | only for builds with update settings; see Signing a release manifest |
+
+To exercise the cross-disk recovery tests, place the Cargo target directory on a different physical disk from the Windows temporary folder.
 
 ## Signing a release manifest
 

@@ -1,0 +1,35 @@
+{
+  "body": {
+    "entry": {
+      "log_index": 181,
+      "row": {
+        "action_id": "33333333333333333333333333333333",
+        "actor": "agent",
+        "args": {
+          "args": {
+            "kind": "tokens",
+            "value": [
+              "--days",
+              "30"
+            ]
+          }
+        },
+        "command": "toolkit.crashes",
+        "ended_ms": 1794000001500,
+        "exec_id": "22222222222222222222222222222222",
+        "kind": "toolkit",
+        "outcome": "2 stop codes",
+        "row": "action",
+        "started_ms": 1794000000000,
+        "state": "done"
+      }
+    },
+    "session_id": "11111111111111111111111111111111",
+    "type": "action"
+  },
+  "ch": "action",
+  "v": [
+    1,
+    0
+  ]
+}

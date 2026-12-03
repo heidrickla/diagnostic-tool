@@ -579,7 +579,7 @@ fn pump(limit: Duration, wait_on: HANDLE, mut until: impl FnMut() -> bool) {
 /// on this thread), and set `cancel` to close the window within a second. The result says
 /// how it ended; its serialized form never carries the key.
 ///
-/// - `KeyRead`: `result.key` holds the key. Pass `key.as_str()` to the unlock step and drop
+/// - `KeyRead`: `result.key` holds the key. Move it into the unlock step and drop
 ///   it.
 /// - `NoMatch`, `NotUnderstood`, `Cancelled`: no key; go on to manual entry (the window told
 ///   the technician which key ID to copy).

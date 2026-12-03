@@ -1,0 +1,11 @@
+{
+  "body": {
+    "offset": 1052672,
+    "type": "console_ack"
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "body": {
+    "connection_id": "44444444444444444444444444444444",
+    "operator": "Technician",
+    "type": "paired"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

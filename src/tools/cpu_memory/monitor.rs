@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use support_wire::session::MonitorSample;
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
     PdhGetFormattedCounterValue, PdhOpenQueryW, PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W,
@@ -306,6 +307,7 @@ pub struct MemoryStatus {
 }
 
 pub fn memory_status() -> Option<MemoryStatus> {
+    crate::live::reading("the physical memory totals");
     use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain integers; the length is set before the call.
@@ -358,10 +360,13 @@ struct Pdh {
     performance: Option<*mut c_void>,
     frequency: Option<*mut c_void>,
     memory: [Option<*mut c_void>; 5],
+    disk_idle: Option<*mut c_void>,
+    disk_bytes: Option<*mut c_void>,
+    net_bytes: Option<*mut c_void>,
 }
 
 impl Pdh {
-    fn open(series: &Series) -> Option<Self> {
+    fn open(series: &Series, support: bool) -> Option<Self> {
         let mut query = null_mut();
         // SAFETY: a null source means live data; `query` is a valid out pointer.
         if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 {
@@ -374,6 +379,7 @@ impl Pdh {
             (unsafe { PdhAddEnglishCounterW(query, path.as_ptr(), 0, &mut counter) } == 0)
                 .then_some(counter)
         };
+        let drive = if support { system_drive() } else { None };
         let pdh = Pdh {
             query,
             processors: (series.cpu || series.per_processor)
@@ -386,6 +392,15 @@ impl Pdh {
             } else {
                 [None; 5]
             },
+            disk_idle: drive
+                .as_ref()
+                .and_then(|drive| add(&format!(r"\LogicalDisk({drive})\% Idle Time"))),
+            disk_bytes: drive
+                .as_ref()
+                .and_then(|drive| add(&format!(r"\LogicalDisk({drive})\Disk Bytes/sec"))),
+            net_bytes: support
+                .then(|| add(r"\Network Interface(*)\Bytes Total/sec"))
+                .flatten(),
         };
         // The rate counters need a first collection to compare against.
         // SAFETY: the query is open.
@@ -414,18 +429,16 @@ impl Pdh {
         v.is_finite().then_some(v)
     }
 
-    /// Every instance of the processor counter, "_Total" and the per-group totals apart.
-    fn processors(&self) -> (Option<f64>, Vec<Option<f64>>) {
-        let Some(counter) = self.processors else {
-            return (None, Vec::new());
+    fn instances(counter: Option<*mut c_void>, format: u32) -> Vec<(String, u32, f64)> {
+        let Some(counter) = counter else {
+            return Vec::new();
         };
         let (mut size, mut count) = (0u32, 0u32);
+        let format = PDH_FMT_DOUBLE | format;
         // SAFETY: a size query with a null buffer.
-        unsafe {
-            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, null_mut())
-        };
+        unsafe { PdhGetFormattedCounterArrayW(counter, format, &mut size, &mut count, null_mut()) };
         if size == 0 || size > 1 << 20 {
-            return (None, Vec::new());
+            return Vec::new();
         }
         // u64 storage keeps the items aligned.
         let mut storage = vec![0u64; (size as usize).div_ceil(8)];
@@ -433,14 +446,14 @@ impl Pdh {
         let status = unsafe {
             PdhGetFormattedCounterArrayW(
                 counter,
-                PDH_FMT_DOUBLE,
+                format,
                 &mut size,
                 &mut count,
                 storage.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
             )
         };
         if status != 0 {
-            return (None, Vec::new());
+            return Vec::new();
         }
         let count =
             (count as usize).min(storage.len() * 8 / size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
@@ -451,7 +464,7 @@ impl Pdh {
                 count,
             )
         };
-        let read: Vec<(String, u32, f64)> = items
+        items
             .iter()
             .filter(|item| !item.szName.is_null())
             .map(|item| {
@@ -465,9 +478,52 @@ impl Pdh {
                     )
                 }
             })
-            .collect();
-        processor_values(&read)
+            .collect()
     }
+
+    fn processors(&self) -> (Option<f64>, Vec<Option<f64>>) {
+        processor_values(&Self::instances(self.processors, 0))
+    }
+
+    fn support_io(&self) -> SupportIo {
+        crate::live::reading("the support drive and network performance counters");
+        let net_bytes = Self::instances(self.net_bytes, PDH_FMT_NOCAP100)
+            .into_iter()
+            .filter(|(instance, status, value)| {
+                instance != "_Total" && *status <= 1 && value.is_finite() && *value >= 0.0
+            })
+            .map(|(_, _, value)| value as u64)
+            .reduce(u64::saturating_add);
+        SupportIo {
+            disk_active: Self::value(self.disk_idle, 0)
+                .map(|idle| (100.0 - idle).clamp(0.0, 100.0) as f32),
+            disk_bytes: Self::value(self.disk_bytes, PDH_FMT_NOCAP100)
+                .filter(|value| *value >= 0.0)
+                .map(|value| value as u64),
+            net_bytes,
+        }
+    }
+}
+
+fn system_drive() -> Option<String> {
+    crate::live::reading("the Windows system drive");
+    let mut path = [0u16; 260];
+    // SAFETY: path is writable for the given length.
+    let len = unsafe {
+        windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW(
+            path.as_mut_ptr(),
+            path.len() as u32,
+        )
+    } as usize;
+    (len > 2 && len < path.len() && path[1] == u16::from(b':'))
+        .then(|| String::from_utf16_lossy(&path[..2]))
+}
+
+#[derive(Default)]
+struct SupportIo {
+    disk_active: Option<f32>,
+    disk_bytes: Option<u64>,
+    net_bytes: Option<u64>,
 }
 
 /// The total and each processor's value, in processor order, from (instance name, status,
@@ -549,8 +605,6 @@ fn unix_ms() -> u64 {
 }
 
 fn take(pdh: Option<&Pdh>, series: &Series, index: u64, start: Instant) -> Sample {
-    let collected = pdh.is_some_and(Pdh::collect);
-    let pdh = pdh.filter(|_| collected);
     let (total, each) = pdh.map(Pdh::processors).unwrap_or_default();
     let clock = pdh.and_then(|p| {
         let performance = Pdh::value(p.performance, PDH_FMT_NOCAP100)?;
@@ -561,8 +615,10 @@ fn take(pdh: Option<&Pdh>, series: &Series, index: u64, start: Instant) -> Sampl
         .then(memory_status)
         .flatten();
     let lists = pdh.map_or([None; 5], |p| p.memory.map(|c| Pdh::value(c, 0)));
-    // SAFETY: no arguments.
-    let uptime = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
+    let uptime = series.system.then(|| {
+        // SAFETY: no arguments.
+        unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() / 1000 }
+    });
     Sample {
         index,
         elapsed_ms: start.elapsed().as_millis() as u64,
@@ -581,7 +637,7 @@ fn take(pdh: Option<&Pdh>, series: &Series, index: u64, start: Instant) -> Sampl
         processes: series.system.then(|| status.map(|s| s.processes)).flatten(),
         threads: series.system.then(|| status.map(|s| s.threads)).flatten(),
         handles: series.system.then(|| status.map(|s| s.handles)).flatten(),
-        uptime_s: series.system.then_some(uptime),
+        uptime_s: uptime,
     }
 }
 
@@ -594,9 +650,60 @@ pub fn run(
     cancel: &AtomicBool,
 ) -> Result<Summary, String> {
     crate::live::reading("the performance counters");
+    run_readings(options, &mut |event, _| on_event(event), cancel, false)
+}
+
+/// Use the same PDH query and cadence as the CPU and memory tool for the support graph.
+pub fn run_support(
+    on_sample: &mut dyn FnMut(MonitorSample),
+    cancel: &AtomicBool,
+) -> Result<Summary, String> {
+    crate::live::reading("the support performance counters");
+    let options = MonitorOptions {
+        series: Series {
+            cpu: true,
+            memory: true,
+            per_processor: false,
+            clock: false,
+            system: false,
+        },
+        ..MonitorOptions::default()
+    };
+    run_readings(
+        &options,
+        &mut |event, io| {
+            if let Event::Sample(sample) = event {
+                on_sample(MonitorSample {
+                    at_ms: sample.unix_ms,
+                    cpu_percent: sample.cpu_percent.map(|cpu| cpu as f32),
+                    memory_percent: sample.memory.filter(|memory| memory.total_bytes > 0).map(
+                        |memory| {
+                            (100.0 * memory.in_use_bytes as f64 / memory.total_bytes as f64) as f32
+                        },
+                    ),
+                    disk_active_percent: io.disk_active,
+                    disk_bytes_per_s: io.disk_bytes,
+                    net_bytes_per_s: io.net_bytes,
+                });
+            }
+        },
+        cancel,
+        true,
+    )
+}
+
+fn run_readings(
+    options: &MonitorOptions,
+    on_event: &mut dyn FnMut(Event, SupportIo),
+    cancel: &AtomicBool,
+    support: bool,
+) -> Result<Summary, String> {
     options.check()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(Totals::default().summary(Some(Ended::Cancelled)));
+    }
     let series = options.series;
-    let pdh = Pdh::open(&series);
+    let pdh = Pdh::open(&series, support);
     let mut unavailable = Vec::new();
     match &pdh {
         None => unavailable.push("performance counters: Windows did not open a query".into()),
@@ -616,11 +723,14 @@ pub fn run(
         p.collect();
         Pdh::value(p.frequency, 0)
     });
-    on_event(Event::Started {
-        logical_processors: logical_processors(),
-        base_mhz: base,
-        unavailable,
-    });
+    on_event(
+        Event::Started {
+            logical_processors: logical_processors(),
+            base_mhz: base,
+            unavailable,
+        },
+        SupportIo::default(),
+    );
     let start = Instant::now();
     let interval = Duration::from_millis(u64::from(options.interval_ms));
     let mut totals = Totals::default();
@@ -637,9 +747,13 @@ pub fn run(
         if cancel.load(Ordering::Relaxed) {
             return Ok(totals.summary(Some(Ended::Cancelled)));
         }
-        let sample = take(pdh.as_ref(), &series, index, start);
+        let collected = pdh.as_ref().filter(|pdh| pdh.collect());
+        let sample = take(collected, &series, index, start);
         totals.add(&sample);
-        on_event(Event::Sample(sample));
+        let io = collected
+            .filter(|_| support)
+            .map_or_else(SupportIo::default, Pdh::support_io);
+        on_event(Event::Sample(sample), io);
         index += 1;
         if options.max_samples.is_some_and(|max| index >= max) {
             return Ok(totals.summary(Some(Ended::Reached)));

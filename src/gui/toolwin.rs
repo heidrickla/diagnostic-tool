@@ -3,7 +3,13 @@
 //! that is already open brings its window forward.
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+use serde_json::{json, Value};
+use support_wire::recovery::{
+    PortCycleRequestState, RecoveryProgress, RecoverySource, RecoveryStatus, RecoveryWindow,
+};
 
 use diagnostics::ui_layout::scale;
 use windows_sys::core::PCWSTR;
@@ -56,6 +62,25 @@ pub trait Page {
     /// A button, edit or list notification. Returning an Ask shows it, and runs `then`
     /// through this same call if accepted.
     fn command(&mut self, hwnd: HWND, id: usize, code: u16) -> Option<Ask>;
+    fn channel_progress(&self) -> RecoveryProgress {
+        RecoveryProgress::default()
+    }
+    fn channel_source(&self) -> Option<RecoverySource> {
+        None
+    }
+    fn command_folder(&self, _request: &crate::command_channel::Request) -> Result<String, String> {
+        Err("Choose a destination folder first.".into())
+    }
+    fn channel_command(
+        &mut self,
+        _hwnd: HWND,
+        _request: &crate::command_channel::Request,
+    ) -> Result<&'static str, String> {
+        Err("This window does not take that command.".into())
+    }
+    fn channel_open_tool(&mut self, _hwnd: HWND, _tool: &str) -> Result<u64, String> {
+        Err("This window does not open recovery tools.".into())
+    }
     /// Called four times a second, to pick up background results.
     fn tick(&mut self, hwnd: HWND);
     /// Draws one item of one of the page's lists.
@@ -96,6 +121,7 @@ pub struct ItemState {
 thread_local! {
     static PAGES: RefCell<HashMap<isize, Box<dyn Page>>> = RefCell::new(HashMap::new());
     static OPEN: RefCell<HashMap<String, isize>> = RefCell::new(HashMap::new());
+    static CHANNEL: RefCell<HashMap<isize, ChannelWindow>> = RefCell::new(HashMap::new());
     /// Item heights in 96-dpi pixels by list control id, read during WM_MEASUREITEM.
     static HEIGHTS: RefCell<HashMap<usize, i32>> = RefCell::new(HashMap::new());
     /// Owner-drawn surfaces each page paints itself (`canvas`), by window and control id, so
@@ -107,6 +133,194 @@ thread_local! {
     static EMPTY: RefCell<HashMap<isize, String>> = RefCell::new(HashMap::new());
     /// The content height each window was last fitted to, so `fit` acts only on growth.
     static FITTED: RefCell<HashMap<isize, i32>> = RefCell::new(HashMap::new());
+}
+
+static NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ChannelWindow {
+    id: u64,
+    key: String,
+    owner: isize,
+    commandable: bool,
+    source: Option<RecoverySource>,
+}
+
+pub fn mark_commandable(key: &str) {
+    if let Some(hwnd) = OPEN.with(|open| open.borrow().get(key).copied()) {
+        CHANNEL.with(|windows| {
+            if let Some(window) = windows.borrow_mut().get_mut(&hwnd) {
+                window.commandable = true;
+            }
+        });
+    }
+}
+
+fn mark_commandable_hwnd(hwnd: HWND) {
+    CHANNEL.with(|windows| {
+        if let Some(window) = windows.borrow_mut().get_mut(&(hwnd as isize)) {
+            window.commandable = true;
+        }
+    });
+}
+
+pub fn channel_status() -> Value {
+    let mut windows = CHANNEL.with(|windows| {
+        windows
+            .borrow()
+            .iter()
+            .map(|(hwnd, window)| {
+                let (source, progress) = PAGES.with(|pages| {
+                    pages.borrow().get(hwnd).map_or_else(
+                        || (None, RecoveryProgress::busy()),
+                        |page| (page.channel_source(), page.channel_progress()),
+                    )
+                });
+                RecoveryWindow {
+                    id: window.id,
+                    kind: window.key.as_str().into(),
+                    commandable: window.commandable,
+                    source: source.or_else(|| window.source.clone()).unwrap_or_default(),
+                    progress,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    windows.sort_by_key(|status| status.id);
+    json!(RecoveryStatus { windows })
+}
+
+pub fn has_owned_tools(owner: HWND) -> bool {
+    CHANNEL.with(|windows| {
+        windows
+            .borrow()
+            .values()
+            .any(|window| window.owner == owner as isize)
+    })
+}
+
+pub fn channel_id_of(key: &str) -> Option<u64> {
+    let hwnd = OPEN.with(|open| open.borrow().get(key).copied())?;
+    CHANNEL.with(|windows| windows.borrow().get(&hwnd).map(|window| window.id))
+}
+
+pub fn owned_tool_running(owner: HWND, status: &Value) -> bool {
+    let ids = CHANNEL.with(|windows| {
+        windows
+            .borrow()
+            .values()
+            .filter(|window| window.owner == owner as isize)
+            .map(|window| window.id)
+            .collect::<Vec<_>>()
+    });
+    status["windows"].as_array().is_some_and(|windows| {
+        windows.iter().any(|window| {
+            ids.contains(&window["id"].as_u64().unwrap_or(0))
+                && matches!(
+                    window["run_state"].as_str(),
+                    Some("running" | "paused" | "stopping")
+                )
+        })
+    })
+}
+
+fn resolve_channel_window(
+    request: &crate::command_channel::Request,
+) -> Result<(isize, bool, String), Value> {
+    CHANNEL.with(|windows| {
+        let windows = windows.borrow();
+        if let Some(id) = request.window {
+            windows.iter().find(|(_, w)| w.id == id).map(|(h, w)| (*h, w.commandable, w.key.clone()))
+        } else {
+            let images: Vec<_> = windows
+                .iter()
+                .filter(|(_, w)| w.key == "rescue-image")
+                .collect();
+            (images.len() == 1).then(|| (*images[0].0, images[0].1.commandable, images[0].1.key.clone()))
+        }
+    }).ok_or_else(|| json!({"result":"refused","code":"window","words":"Choose an open window with --window ID."}))
+}
+
+pub fn channel_folder(request: &crate::command_channel::Request) -> Value {
+    let (hwnd, commandable, kind) = match resolve_channel_window(request) {
+        Ok(target) => target,
+        Err(reply) => return reply,
+    };
+    if kind != "rescue-image" {
+        return json!({"result":"refused","code":"kind","words":"This window does not take that command."});
+    }
+    if !commandable {
+        return json!({"result":"refused","code":"commandable","words":"Start this forwarded window in the GUI before commanding disk reads."});
+    }
+    let folder = PAGES.with(|pages| pages.borrow().get(&hwnd).map(|p| p.command_folder(request)));
+    match folder {
+        Some(Ok(path)) => json!({"result":"done","folder":path}),
+        Some(Err(words)) => json!({"result":"refused","code":"destination","words":words}),
+        None => json!({"result":"refused","code":"busy","words":"That window is busy."}),
+    }
+}
+
+pub fn channel_command(request: &crate::command_channel::Request) -> Result<Value, String> {
+    let (hwnd, commandable, kind) = resolve_channel_window(request).map_err(|reply| {
+        reply["words"]
+            .as_str()
+            .unwrap_or("Choose a window.")
+            .to_string()
+    })?;
+    let image_window = kind == "rescue-image";
+    let opening = request.verb.strip_prefix("open-tool ");
+    if opening.is_some() && (!kind.starts_with("recovery:") || !commandable) {
+        return Err("Open tools from a commandable recovery main window.".into());
+    }
+    if !image_window
+        && matches!(
+            request.verb.as_str(),
+            "start" | "fill-gaps start" | "cycle-port"
+        )
+    {
+        return Err("This window does not take that command.".into());
+    }
+    if !allowed_to_start(&request.verb, commandable) {
+        return Err("Start this forwarded window in the GUI before commanding disk reads.".into());
+    }
+    let result = with_page(hwnd as HWND, |page| {
+        if let Some(tool) = opening {
+            page.channel_open_tool(hwnd as HWND, tool)
+                .map(|id| json!({"result":"done","window":id}))
+        } else {
+            page.channel_command(hwnd as HWND, request).map(|result| {
+                if request.verb == "cycle-port" {
+                    let state = page
+                        .channel_progress()
+                        .port_cycle
+                        .is_some_and(|cycle| cycle.request_state == PortCycleRequestState::Sent);
+                    json!({"result":result,"request_state":if state { "sent" } else { "pending" }})
+                } else {
+                    json!({"result":result})
+                }
+            })
+        }
+    })
+    .ok_or("That window is busy.")?;
+    fit_page(hwnd as HWND);
+    result
+}
+
+fn allowed_to_start(verb: &str, commandable: bool) -> bool {
+    !matches!(verb, "start" | "fill-gaps start" | "cycle-port") || commandable
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::allowed_to_start;
+
+    #[test]
+    fn forwarded_windows_need_a_person_to_start_disk_io() {
+        assert!(!allowed_to_start("start", false));
+        assert!(!allowed_to_start("fill-gaps start", false));
+        assert!(!allowed_to_start("cycle-port", false));
+        assert!(allowed_to_start("stop", false));
+        assert!(allowed_to_start("start", true));
+    }
 }
 
 /// Runs `f` on a window's page with the page taken out of the map, so a nested message
@@ -169,6 +383,16 @@ fn run_command(hwnd: HWND, id: usize, code: u16) {
     if let Some(ask) = ask {
         if dialog::show(hwnd, &ask.dialog) {
             with_page(hwnd, |page| page.command(hwnd, ask.then, 0));
+            if matches!(ask.then, 30 | 31)
+                && CHANNEL.with(|windows| {
+                    windows
+                        .borrow()
+                        .get(&(hwnd as isize))
+                        .is_some_and(|window| window.key == "rescue-image")
+                })
+            {
+                mark_commandable_hwnd(hwnd);
+            }
         }
     }
 }
@@ -326,6 +550,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             KillTimer(hwnd, TIMER);
             // Dropping the page drops its channels; background work sees the window gone.
             PAGES.with(|p| p.borrow_mut().remove(&(hwnd as isize)));
+            CHANNEL.with(|windows| {
+                windows.borrow_mut().remove(&(hwnd as isize));
+            });
             let key = OPEN.with(|o| {
                 let mut open = o.borrow_mut();
                 let key = open
@@ -454,8 +681,29 @@ pub fn open(owner: HWND, key: &str, make: impl FnOnce() -> Box<dyn Page>) {
     if let Some(key) = page.help_key() {
         help_pane::make(hwnd, key);
     }
+    let page_source = page.channel_source();
     PAGES.with(|p| p.borrow_mut().insert(hwnd as isize, page));
     OPEN.with(|o| o.borrow_mut().insert(key.to_string(), hwnd as isize));
+    let parent = CHANNEL.with(|windows| {
+        windows
+            .borrow()
+            .get(&(owner as isize))
+            .map(|w| (w.commandable, w.source.clone()))
+    });
+    let commandable = parent.as_ref().is_some_and(|w| w.0);
+    let source = page_source.or_else(|| parent.and_then(|w| w.1));
+    CHANNEL.with(|windows| {
+        windows.borrow_mut().insert(
+            hwnd as isize,
+            ChannelWindow {
+                id: NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed),
+                key: key.to_string(),
+                owner: owner as isize,
+                commandable,
+                source,
+            },
+        );
+    });
     relayout(hwnd);
     let natural = PAGES.with(|p| {
         p.borrow()
@@ -1289,14 +1537,261 @@ mod tests {
         fn size(&self) -> ((i32, i32), (i32, i32)) {
             ((200, 100), (100, 50))
         }
+        fn channel_progress(&self) -> RecoveryProgress {
+            RecoveryProgress {
+                port_cycle: Some(support_wire::recovery::PortCycleProgress {
+                    available: true,
+                    request_state: PortCycleRequestState::Pending,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
         fn build(&mut self, _hwnd: HWND) {}
         fn layout(&mut self, _hwnd: HWND, _w: i32, _h: i32, _dpi: u32) {}
         fn command(&mut self, hwnd: HWND, _id: usize, _code: u16) -> Option<Ask> {
             unsafe { DestroyWindow(hwnd) };
             None
         }
+        fn channel_command(
+            &mut self,
+            _hwnd: HWND,
+            request: &crate::command_channel::Request,
+        ) -> Result<&'static str, String> {
+            if request.verb == "cycle-port" {
+                Ok("accepted")
+            } else if request.verb == "stop" {
+                Ok("done")
+            } else {
+                Err("The probe refused the command.".into())
+            }
+        }
         fn tick(&mut self, _hwnd: HWND) {}
         fn draw_item(&self, _: usize, _: usize, _: HDC, _: &RECT, _: ItemState) {}
+    }
+
+    #[test]
+    fn a_typed_channel_request_reaches_the_window_page() {
+        let dropped = Rc::new(Cell::new(false));
+        open(std::ptr::null_mut(), "probe-channel", || {
+            Box::new(Probe(dropped.clone()))
+        });
+        let hwnd = window_of("probe-channel").expect("opened");
+        let id = CHANNEL.with(|windows| windows.borrow().get(&(hwnd as isize)).unwrap().id);
+        let request = crate::command_channel::Request {
+            v: 1,
+            id: json!(17),
+            verb: "stop".into(),
+            window: Some(id),
+            to: None,
+            folder_proof: None,
+            effective_folder: None,
+        };
+        assert_eq!(channel_command(&request), Ok(json!({"result":"done"})));
+        unsafe { DestroyWindow(hwnd) };
+        assert!(dropped.get());
+    }
+
+    #[test]
+    fn cycle_port_dispatch_requires_a_commandable_rescue_image_window() {
+        open(std::ptr::null_mut(), "rescue-image", || {
+            Box::new(Probe(Rc::new(Cell::new(false))))
+        });
+        let hwnd = window_of("rescue-image").unwrap();
+        let id = channel_id_of("rescue-image").unwrap();
+        let request = crate::command_channel::parse(
+            format!(r#"{{"v":1,"id":17,"verb":"cycle-port","window":{id}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            channel_command(&request),
+            Err("Start this forwarded window in the GUI before commanding disk reads.".into())
+        );
+        mark_commandable("rescue-image");
+        assert_eq!(
+            channel_command(&request),
+            Ok(json!({"result":"accepted","request_state":"pending"}))
+        );
+        let status = channel_status();
+        let window = status["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|window| window["id"] == id)
+            .unwrap();
+        assert_eq!(window["port_cycle"]["request_state"], "pending");
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn cycle_port_dispatch_rejects_a_different_window_type() {
+        open(std::ptr::null_mut(), "probe-channel", || {
+            Box::new(Probe(Rc::new(Cell::new(false))))
+        });
+        let hwnd = window_of("probe-channel").unwrap();
+        mark_commandable("probe-channel");
+        let id = channel_id_of("probe-channel").unwrap();
+        let request = crate::command_channel::parse(
+            format!(r#"{{"v":1,"id":19,"verb":"cycle-port","window":{id}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            channel_command(&request),
+            Err("This window does not take that command.".into())
+        );
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    struct CycleProbe(Rc<Cell<u8>>);
+
+    impl Page for CycleProbe {
+        fn title(&self) -> String {
+            "cycle probe".into()
+        }
+        fn size(&self) -> ((i32, i32), (i32, i32)) {
+            ((200, 100), (100, 50))
+        }
+        fn build(&mut self, _hwnd: HWND) {}
+        fn layout(&mut self, _hwnd: HWND, _w: i32, _h: i32, _dpi: u32) {}
+        fn command(&mut self, _hwnd: HWND, _id: usize, _code: u16) -> Option<Ask> {
+            None
+        }
+        fn tick(&mut self, _hwnd: HWND) {}
+        fn draw_item(&self, _: usize, _: usize, _: HDC, _: &RECT, _: ItemState) {}
+        fn channel_progress(&self) -> RecoveryProgress {
+            RecoveryProgress {
+                port_cycle: Some(support_wire::recovery::PortCycleProgress {
+                    available: self.0.get() == 3,
+                    request_state: if self.0.get() == 4 {
+                        PortCycleRequestState::None
+                    } else {
+                        PortCycleRequestState::Pending
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        }
+        fn channel_command(
+            &mut self,
+            _hwnd: HWND,
+            _request: &crate::command_channel::Request,
+        ) -> Result<&'static str, String> {
+            match self.0.get() {
+                0 => Err("The run is not waiting for its dropped drive.".into()),
+                1 => Err("the source USB port could not be proved".into()),
+                2 => Err("a USB port cycle was already sent for this drop".into()),
+                _ => Ok("accepted"),
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_port_dispatch_keeps_each_page_refusal() {
+        let state = Rc::new(Cell::new(0));
+        open(std::ptr::null_mut(), "rescue-image", || {
+            Box::new(CycleProbe(state.clone()))
+        });
+        let hwnd = window_of("rescue-image").unwrap();
+        mark_commandable("rescue-image");
+        let id = channel_id_of("rescue-image").unwrap();
+        let request = crate::command_channel::parse(
+            format!(r#"{{"v":1,"id":18,"verb":"cycle-port","window":{id}}}"#).as_bytes(),
+        )
+        .unwrap();
+        for (value, words) in [
+            (0, "The run is not waiting for its dropped drive."),
+            (1, "the source USB port could not be proved"),
+            (2, "a USB port cycle was already sent for this drop"),
+        ] {
+            state.set(value);
+            assert_eq!(channel_command(&request), Err(words.into()));
+        }
+        state.set(3);
+        assert_eq!(
+            channel_command(&request),
+            Ok(json!({"result":"accepted","request_state":"pending"}))
+        );
+        state.set(4);
+        assert_eq!(
+            channel_command(&request),
+            Ok(json!({"result":"accepted","request_state":"pending"}))
+        );
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn a_checked_out_page_is_busy_in_status_and_commands() {
+        let dropped = Rc::new(Cell::new(false));
+        open(std::ptr::null_mut(), "probe-busy", || {
+            Box::new(Probe(dropped.clone()))
+        });
+        let hwnd = window_of("probe-busy").unwrap();
+        let id = CHANNEL.with(|windows| windows.borrow().get(&(hwnd as isize)).unwrap().id);
+        let page = PAGES
+            .with(|pages| pages.borrow_mut().remove(&(hwnd as isize)))
+            .unwrap();
+        let status = channel_status();
+        let busy = status["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["id"] == id)
+            .unwrap();
+        assert_eq!(busy["run_state"], "busy");
+        assert!(busy["rescued_bytes"].is_null());
+        let request = crate::command_channel::parse(
+            format!(r#"{{"v":1,"id":1,"verb":"stop","window":{id}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            channel_command(&request),
+            Err("That window is busy.".into())
+        );
+        PAGES.with(|pages| pages.borrow_mut().insert(hwnd as isize, page));
+        unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn folder_gate_reports_window_kind_commandability_and_busy_before_probing() {
+        let request_for = |id| {
+            crate::command_channel::parse(
+                format!(r#"{{"v":1,"id":1,"verb":"start","window":{id},"to":"C:\\unused"}}"#)
+                    .as_bytes(),
+            )
+            .unwrap()
+        };
+        let absent = request_for(u64::MAX);
+        assert_eq!(channel_folder(&absent)["code"], "window");
+        open(std::ptr::null_mut(), "recovery:folder-gate", || {
+            Box::new(Probe(Rc::new(Cell::new(false))))
+        });
+        let main = window_of("recovery:folder-gate").unwrap();
+        let main_id = channel_id_of("recovery:folder-gate").unwrap();
+        assert_eq!(channel_folder(&request_for(main_id))["code"], "kind");
+        open(main, "rescue-image", || {
+            Box::new(Probe(Rc::new(Cell::new(false))))
+        });
+        let image = window_of("rescue-image").unwrap();
+        let image_id = channel_id_of("rescue-image").unwrap();
+        assert_eq!(
+            channel_folder(&request_for(image_id))["code"],
+            "commandable"
+        );
+        mark_commandable("rescue-image");
+        assert_eq!(
+            channel_folder(&request_for(image_id))["code"],
+            "destination"
+        );
+        let page = PAGES
+            .with(|pages| pages.borrow_mut().remove(&(image as isize)))
+            .unwrap();
+        assert_eq!(channel_folder(&request_for(image_id))["code"], "busy");
+        PAGES.with(|pages| pages.borrow_mut().insert(image as isize, page));
+        unsafe {
+            DestroyWindow(image);
+            DestroyWindow(main);
+        }
     }
 
     #[test]

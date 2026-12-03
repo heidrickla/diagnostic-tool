@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use super::space::{classify, file_size, list_dir, name_of, Kind};
+use super::space::{classify, file_size, list_dir_while, name_of, Kind};
 
 /// Largest files kept per folder: enough that the drive's largest files are all kept.
 pub const KEEP_FILES: usize = 50;
@@ -161,6 +161,17 @@ struct Shared {
 /// Maps everything under `root` with `threads` workers sharing one queue. Setting `cancel`
 /// ends the scan early; folders not yet listed are marked unfinished.
 pub fn scan(root: &Path, threads: usize, cancel: &AtomicBool, progress: &Progress) -> Map {
+    let mut map = scan_until(root, threads, || cancel.load(Ordering::Relaxed), progress);
+    map.cancelled |= cancel.load(Ordering::Relaxed);
+    map
+}
+
+pub(crate) fn scan_until(
+    root: &Path,
+    threads: usize,
+    stop: impl Fn() -> bool + Sync,
+    progress: &Progress,
+) -> Map {
     crate::live::reading("the file system");
     let started = Instant::now();
     let name = root.to_string_lossy().trim_end_matches('\\').to_string();
@@ -177,7 +188,7 @@ pub fn scan(root: &Path, threads: usize, cancel: &AtomicBool, progress: &Progres
     let wake = Condvar::new();
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
-            scope.spawn(|| worker(&shared, &wake, cancel, progress));
+            scope.spawn(|| worker(&shared, &wake, &stop, progress));
         }
     });
     let shared = shared.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -192,12 +203,13 @@ pub fn scan(root: &Path, threads: usize, cancel: &AtomicBool, progress: &Progres
         folders[parent].unfinished |= unfinished;
     }
     folders[0].total += folders[0].own;
+    let cancelled = folders[0].unfinished;
     Map {
         root: root.to_path_buf(),
         folders,
         unreadable: shared.unreadable,
         skipped_links: shared.skipped_links,
-        cancelled: cancel.load(Ordering::Relaxed),
+        cancelled,
         elapsed: started.elapsed(),
     }
 }
@@ -209,29 +221,37 @@ struct Listing {
     largest: Vec<File>,
     subdirs: Vec<OsString>,
     links: u64,
+    unfinished: bool,
 }
 
-fn list(dir: &Path) -> Result<Listing, u32> {
+fn list(dir: &Path, stop: &impl Fn() -> bool) -> Result<Listing, u32> {
     let mut listing = Listing {
         bytes: 0,
         files: 0,
         largest: Vec::new(),
         subdirs: Vec::new(),
         links: 0,
+        unfinished: false,
     };
-    list_dir(dir, |data| match classify(data.dwFileAttributes) {
-        Kind::File => {
-            let bytes = file_size(data);
-            listing.bytes += bytes;
-            listing.files += 1;
-            listing.largest.push(File {
-                name: String::from_utf16_lossy(name_of(data)),
-                bytes,
-            });
+    listing.unfinished = !list_dir_while(dir, |data| {
+        if stop() {
+            return false;
         }
-        Kind::Cloud => listing.files += 1,
-        Kind::Reparse => listing.links += 1,
-        Kind::Dir => listing.subdirs.push(OsString::from_wide(name_of(data))),
+        match classify(data.dwFileAttributes) {
+            Kind::File => {
+                let bytes = file_size(data);
+                listing.bytes += bytes;
+                listing.files += 1;
+                listing.largest.push(File {
+                    name: String::from_utf16_lossy(name_of(data)),
+                    bytes,
+                });
+            }
+            Kind::Cloud => listing.files += 1,
+            Kind::Reparse => listing.links += 1,
+            Kind::Dir => listing.subdirs.push(OsString::from_wide(name_of(data))),
+        }
+        true
     })?;
     listing
         .largest
@@ -240,12 +260,12 @@ fn list(dir: &Path) -> Result<Listing, u32> {
     Ok(listing)
 }
 
-fn worker(shared: &Mutex<Shared>, wake: &Condvar, cancel: &AtomicBool, progress: &Progress) {
+fn worker(shared: &Mutex<Shared>, wake: &Condvar, stop: &impl Fn() -> bool, progress: &Progress) {
     loop {
         let (path, index) = {
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             loop {
-                if cancel.load(Ordering::Relaxed) {
+                if stop() {
                     let left: Vec<(PathBuf, usize)> = guard.queue.drain(..).collect();
                     for (_, index) in left {
                         guard.folders[index].unfinished = true;
@@ -267,7 +287,7 @@ fn worker(shared: &Mutex<Shared>, wake: &Condvar, cancel: &AtomicBool, progress:
                     .0;
             }
         };
-        let listed = list(&path);
+        let listed = list(&path, stop);
         progress.folders.fetch_add(1, Ordering::Relaxed);
         let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.active -= 1;
@@ -279,6 +299,7 @@ fn worker(shared: &Mutex<Shared>, wake: &Condvar, cancel: &AtomicBool, progress:
                 folder.own = listing.bytes;
                 folder.files = listing.files;
                 folder.largest = listing.largest;
+                folder.unfinished = listing.unfinished;
                 for name in listing.subdirs {
                     let child = guard.folders.len();
                     guard.folders.push(Folder {
@@ -463,6 +484,16 @@ mod tests {
         assert!(map.cancelled);
         assert!(map.folders[0].unfinished);
         assert!(map.view(0, 10).lines.is_empty());
+
+        let checks = AtomicU64::new(0);
+        let map = scan_until(
+            &s.0,
+            1,
+            || checks.fetch_add(1, Ordering::Relaxed) >= 1,
+            &Progress::default(),
+        );
+        assert!(map.cancelled && map.folders[0].unfinished);
+        assert_eq!(map.folders[0].total, 0);
     }
 
     #[test]

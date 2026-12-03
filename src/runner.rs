@@ -1,5 +1,7 @@
 //! Bounded execution of one fixed PowerShell script as a current-user child process.
+use std::ffi::OsString;
 use std::io::{self, Read};
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
@@ -9,6 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
 };
@@ -22,11 +25,11 @@ use windows_sys::Win32::System::Threading::{
     OpenThread, ResumeThread, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     THREAD_SUSPEND_RESUME,
 };
+use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramData, SHGetKnownFolderPath};
 
 pub const COMMAND_TIME: Duration = Duration::from_secs(12);
-/// The hardware inventory loads the PnP module: 2.4 s on a current desktop, 5.7 to 8.3 s
-/// on a 2014 Xeon VM, past 12 s there under load. Older PCs get room for it.
-pub const INVENTORY_TIME: Duration = Duration::from_secs(30);
+/// The hardware inventory's limit, from the shared catalog (`INVENTORY_SECONDS` says why).
+pub const INVENTORY_TIME: Duration = Duration::from_secs(support_wire::catalog::INVENTORY_SECONDS);
 pub const OUTPUT_LIMIT: usize = 4096;
 
 type Handle = *mut std::ffi::c_void;
@@ -148,6 +151,57 @@ pub fn powershell_path() -> io::Result<PathBuf> {
     Ok(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
 }
 
+/// The machine-wide variables the child needs when this process lacks them. The Windows
+/// Update client expands them itself and, unset, writes `%ProgramData%\...` under the
+/// current directory.
+fn missing_machine_variables(
+    get: impl Fn(&str) -> Option<OsString>,
+    program_data: impl FnOnce() -> Option<PathBuf>,
+) -> Vec<(&'static str, OsString)> {
+    let set = |name| get(name).is_some_and(|value| !value.is_empty());
+    let drive = get("SystemRoot")
+        .and_then(|root| {
+            root.to_str()
+                .map(|root| root.chars().take(2).collect::<String>())
+        })
+        .filter(|drive| drive.len() == 2 && drive.ends_with(':'));
+    let mut missing = Vec::new();
+    if !set("SystemDrive") {
+        missing.extend(
+            drive
+                .clone()
+                .map(|drive| ("SystemDrive", OsString::from(drive))),
+        );
+    }
+    if !set("ProgramData") {
+        let folder = program_data()
+            .or_else(|| drive.map(|drive| PathBuf::from(format!(r"{drive}\ProgramData"))));
+        missing.extend(folder.map(|folder| ("ProgramData", folder.into_os_string())));
+    }
+    missing
+}
+
+fn known_program_data() -> Option<PathBuf> {
+    let mut wide = std::ptr::null_mut();
+    // SAFETY: the known-folder API returns a NUL-terminated allocation on success.
+    let result =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, 0, std::ptr::null_mut(), &mut wide) };
+    if result < 0 || wide.is_null() {
+        return None;
+    }
+    // SAFETY: `wide` is NUL-terminated and freed once after the copy.
+    let folder = unsafe {
+        let mut len = 0;
+        while *wide.add(len) != 0 {
+            len += 1;
+        }
+        let folder = OsString::from_wide(std::slice::from_raw_parts(wide, len));
+        CoTaskMemFree(wide.cast());
+        folder
+    };
+    Some(PathBuf::from(folder))
+}
+
 /// Resumes the main thread of a process created suspended.
 fn resume_process(pid: u32) -> io::Result<()> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -209,6 +263,10 @@ pub fn run_process_limited(
         // Suspended until it is in the job, so no descendant can start outside it;
         // below-normal priority keeps the foreground app responsive.
         .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED | BELOW_NORMAL_PRIORITY_CLASS)
+        .envs(missing_machine_variables(
+            |name| std::env::var_os(name),
+            known_program_data,
+        ))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -264,6 +322,52 @@ mod tests {
 
     fn run(script: &str, deadline: Instant, cancel: Arc<AtomicBool>) -> Result<String, RunError> {
         run_process(script, deadline, cancel)
+    }
+
+    /// A variable the Windows Update client expands for itself; when it is missing the
+    /// client writes `%ProgramData%\...` under the current directory.
+    #[test]
+    fn the_child_has_the_machine_wide_variables() {
+        let out = run(
+            "'[' + $env:ProgramData + '][' + $env:SystemDrive + ']'",
+            Instant::now() + COMMAND_TIME,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        let (data, drive) = out
+            .trim()
+            .strip_prefix('[')
+            .and_then(|o| o.strip_suffix(']'))
+            .and_then(|o| o.split_once("]["))
+            .unwrap();
+        assert!(
+            std::path::Path::new(data).is_absolute()
+                && data.to_lowercase().ends_with("programdata"),
+            "ProgramData in the child is {data:?}"
+        );
+        assert!(
+            drive.len() == 2 && drive.ends_with(':'),
+            "SystemDrive in the child is {drive:?}"
+        );
+    }
+
+    #[test]
+    fn absent_machine_variables_come_from_the_system_root_and_known_folder() {
+        let none = |_: &str| None;
+        let root = |name: &str| (name == "SystemRoot").then(|| OsString::from(r"D:\WINDOWS"));
+        let got = missing_machine_variables(root, || Some(PathBuf::from(r"E:\Data")));
+        assert_eq!(
+            got,
+            vec![
+                ("SystemDrive", OsString::from("D:")),
+                ("ProgramData", OsString::from(r"E:\Data"))
+            ]
+        );
+        let got = missing_machine_variables(root, || None);
+        assert_eq!(got[1], ("ProgramData", OsString::from(r"D:\ProgramData")));
+        assert!(missing_machine_variables(none, || None).is_empty());
+        let full = |_: &str| Some(OsString::from("x"));
+        assert!(missing_machine_variables(full, || unreachable!()).is_empty());
     }
 
     #[test]

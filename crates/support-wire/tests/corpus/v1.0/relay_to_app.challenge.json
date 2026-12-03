@@ -1,0 +1,11 @@
+{
+  "body": {
+    "nonce": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "type": "challenge"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

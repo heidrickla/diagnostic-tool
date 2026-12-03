@@ -1,0 +1,62 @@
+{
+  "body": {
+    "generation": "77777777777777777777777777777777",
+    "type": "view_snapshot",
+    "version": 7,
+    "view": {
+      "badge": {
+        "text": "Checking",
+        "tone": "running"
+      },
+      "buttons": [
+        {
+          "action": "ui.main.pause",
+          "caption": "Pause",
+          "enabled": true
+        },
+        {
+          "action": "ui.main.hardware",
+          "caption": "View hardware",
+          "enabled": false
+        }
+      ],
+      "message": {
+        "text": "",
+        "tone": "neutral"
+      },
+      "progress": {
+        "done": 3,
+        "left": "3 of 14",
+        "right": "about 2 minutes left",
+        "total": 14
+      },
+      "remote": {
+        "console_open": true,
+        "keep_awake": true,
+        "link": "paired",
+        "operator": "Technician"
+      },
+      "rows": [
+        {
+          "id": "disk.free",
+          "label": "Windows drive space",
+          "opens_tool": "space",
+          "result": "41 GB free of 512 GB",
+          "tone": "ok"
+        }
+      ],
+      "rows_page": {
+        "offset": 0,
+        "total": 14
+      },
+      "subtitle": "Read-only checks are running. You can keep using your computer.",
+      "title": "Diagnostic Tool",
+      "window": "main"
+    }
+  },
+  "ch": "view",
+  "v": [
+    2,
+    0
+  ]
+}

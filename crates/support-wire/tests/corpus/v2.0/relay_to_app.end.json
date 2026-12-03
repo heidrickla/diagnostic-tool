@@ -1,0 +1,12 @@
+{
+  "body": {
+    "exec_id": "28282828282828282828282828282828",
+    "reason": "ended_by_operator",
+    "type": "end"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}

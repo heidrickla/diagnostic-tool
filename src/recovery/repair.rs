@@ -1540,7 +1540,7 @@ mod tests {
     /// runs chkdsk /f on its first volume (which must end 0 or 1), reopens the kept copy's
     /// parent, and discards the copy; the image must end unchanged.
     #[test]
-    #[ignore]
+    #[ignore = "needs an elevated Windows session and fixtures set by DIAGTOOL_REPAIR_IMAGE and DIAGTOOL_REPAIR_FOLDER"]
     fn live_repair_on_a_copy() {
         use crate::recovery::fs::{parts, Progress};
         use crate::recovery::reader::Reader;

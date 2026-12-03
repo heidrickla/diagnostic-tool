@@ -1741,7 +1741,7 @@ mod tests {
         let bitlocker = include_str!("../../recovery/bitlocker.rs");
         let unlock = &bitlocker[bitlocker.find("pub fn unlock_with_key_text(").unwrap()..];
         let kept = unlock.find("keep_out_of_dumps()").unwrap();
-        assert!(kept < unlock.find("RecoveryKey::parse(text)").unwrap());
+        assert!(kept < unlock.find("WmiPassword::parse(text)").unwrap());
         let view = include_str!("../../gui/bitlocker_view.rs");
         let find = &view[view.find("fn find_key(").unwrap()..];
         assert!(find.find("self.kept_out()").unwrap() < find.find("self.start_job(").unwrap());

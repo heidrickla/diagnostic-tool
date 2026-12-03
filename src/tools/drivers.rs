@@ -13,16 +13,7 @@ use super::hash::{interpret_status, rfc3339};
 use super::{Args, Output, Tool};
 
 pub const TOOL: Tool = Tool {
-    name: "drivers",
-    summary: "third-party driver packages and devices with a problem code",
-    usage: "\
-Usage: toolkit drivers [--all]
-  --all   also list Microsoft inbox packages and the devices that are not present
-
-Lists the third-party driver packages in the driver store (INF name, provider, class,
-version, date, signer), then the devices that are present and report a problem code
-(for example 28, drivers not installed) with what the code means, then a count of
-devices that are not present but still hold a driver. Finishes within 25 seconds.",
+    spec: &support_wire::catalog::DRIVERS,
     run,
 };
 

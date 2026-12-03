@@ -1,0 +1,12 @@
+{
+  "body": {
+    "cols": 120,
+    "rows": 30,
+    "type": "console_resize"
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

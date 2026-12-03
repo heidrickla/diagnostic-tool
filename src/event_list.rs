@@ -421,6 +421,7 @@ pub fn read(
             unavailable: Some(reason),
         };
         let (found, read) = match outcome {
+            Ok((_, reads)) if events::read_cancelled(&reads) => return Err(ReadError::Cancelled),
             Ok((found, mut reads)) => {
                 let read = reads
                     .pop()

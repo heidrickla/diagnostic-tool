@@ -523,18 +523,20 @@ impl BitLockerView {
         let Some(lookup) = self.lookup.as_ref() else {
             return;
         };
-        let found = result.as_ref().ok().and_then(|r| {
-            r.keys
+        let mut result = result;
+        if let Ok(result) = &mut result {
+            if let Some(index) = result
+                .keys
                 .iter()
-                .find(|saved| r.found.iter().any(|f| f.path == saved.path))
-        });
-        if let Some(saved) = found {
-            let key = KeyText::copy_of(saved.key.as_str());
-            self.key_from = Some(format!("the key saved in {}", saved.path.display()));
-            let (device_id, confirmed) = (lookup.device_id.clone(), lookup.confirmed);
-            self.lookup = None;
-            self.unlock_with(device_id, key, confirmed);
-            return;
+                .position(|saved| result.found.iter().any(|found| found.path == saved.path))
+            {
+                let saved = result.keys.remove(index);
+                self.key_from = Some(format!("the key saved in {}", saved.path.display()));
+                let (device_id, confirmed) = (lookup.device_id.clone(), lookup.confirmed);
+                self.lookup = None;
+                self.unlock_with(device_id, KeyText::from_recovery(saved.key), confirmed);
+                return;
+            }
         }
         let why = match &result {
             Ok(r) if !r.roots_given_up.is_empty() => format!(
@@ -573,10 +575,13 @@ impl BitLockerView {
             &mut |_| {},
             &AtomicBool::new(false),
         );
-        if let Some(key) = &result.key {
-            let key = KeyText::copy_of(key.as_str());
+        if let Some(key) = result.key {
             self.key_from = Some("the key read from the customer's Microsoft account".into());
-            self.unlock_with(lookup.device_id, key, lookup.confirmed);
+            self.unlock_with(
+                lookup.device_id,
+                KeyText::from_recovery(key),
+                lookup.confirmed,
+            );
             return;
         }
         let typed = "Type the recovery key in the box instead.";
@@ -1040,21 +1045,15 @@ mod tests {
         assert!(advice(false).contains("writes nothing"));
     }
 
-    /// The guard: a key a lookup found is read out only into the unlock's zeroing type, and
-    /// no part of it is shown, as the typed key is not.
+    /// The guard: both lookup paths give ownership of the key straight to the unlock.
     #[test]
     fn a_looked_up_key_goes_only_into_the_unlock() {
         let code = include_str!("bitlocker_view.rs");
         let code = code.split("#[cfg(test)]").next().unwrap();
-        let reads: Vec<&str> = code.lines().filter(|l| l.contains(".as_str()")).collect();
-        assert_eq!(reads.len(), 2, "the key file's key and the account's key");
-        for line in reads {
-            assert!(
-                line.contains("KeyText::copy_of(key.as_str())")
-                    || line.contains("KeyText::copy_of(saved.key.as_str())"),
-                "{line}"
-            );
-        }
+        assert_eq!(code.matches("KeyText::from_recovery(").count(), 2);
+        assert!(!code.contains("KeyText::copy_of("));
+        assert!(!code.contains(".with_dashed("));
+        assert!(!code.contains(".digits("));
         assert!(!code.contains("last_group"), "part of a key is shown");
     }
 

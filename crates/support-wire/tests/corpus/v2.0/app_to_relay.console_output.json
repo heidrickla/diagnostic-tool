@@ -1,0 +1,12 @@
+{
+  "body": {
+    "data": "PS C:\\> Get-Date\r\n",
+    "offset": 1048576,
+    "type": "console_output"
+  },
+  "ch": "console",
+  "v": [
+    2,
+    0
+  ]
+}

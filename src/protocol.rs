@@ -152,113 +152,13 @@ pub fn fixture(
     (broker, operator, friend, invitation)
 }
 
-pub const TOOLKIT_PREFIX: &str = "toolkit.";
+pub use support_wire::catalog::{
+    check_arguments, toolkit_commands, toolkit_deadline_text, toolkit_seconds,
+};
 
 /// The toolkit tool a `toolkit.<name>` command runs.
 pub fn toolkit_tool(command_id: &str) -> Option<&'static Tool> {
-    command_id
-        .strip_prefix(TOOLKIT_PREFIX)
-        .and_then(tools::find)
-}
-
-/// `toolkit.<name>` for every tool in `tools::TOOLS`, built once.
-pub fn toolkit_commands() -> &'static [&'static str] {
-    static IDS: OnceLock<Vec<&'static str>> = OnceLock::new();
-    IDS.get_or_init(|| {
-        tools::TOOLS
-            .iter()
-            .map(|tool| &*Box::leak(format!("{TOOLKIT_PREFIX}{}", tool.name).into_boxed_str()))
-            .collect()
-    })
-}
-
-/// How long a toolkit tool may take, from its own time bound.
-#[derive(Clone, Copy, Debug)]
-pub enum Bound {
-    Fixed(u64),
-    /// The value of a `--seconds`-style flag, or its default.
-    Flag(&'static str, u64),
-    /// One bound with the switch, another without.
-    Switch(&'static str, u64, u64),
-}
-
-/// Seconds added to every toolkit bound for start-up, rendering and upload.
-pub const TOOLKIT_MARGIN_SECONDS: u64 = 5;
-
-/// Each toolkit tool's time bound, from the limit in its code or usage.
-pub const TOOLKIT_BOUNDS: &[(&str, Bound)] = &[
-    ("events", Bound::Fixed(60)),
-    ("timeline", Bound::Fixed(30)),
-    ("crashes", Bound::Fixed(20)),
-    ("drives", Bound::Fixed(20)),
-    ("startup", Bound::Fixed(30)),
-    ("network", Bound::Switch("--quick", 10, 30)),
-    ("perf", Bound::Flag("--seconds", 30)),
-    ("battery", Bound::Fixed(5)),
-    ("space", Bound::Flag("--seconds", 60)),
-    ("hash", Bound::Fixed(30)),
-    ("drivers", Bound::Fixed(25)),
-    ("updates", Bound::Fixed(28)),
-];
-
-fn bound(name: &str) -> Option<Bound> {
-    TOOLKIT_BOUNDS
-        .iter()
-        .find(|(tool, _)| *tool == name)
-        .map(|(_, bound)| *bound)
-}
-
-/// A command's own deadline in seconds: a toolkit tool's bound for these arguments, or
-/// the inventory's, plus the margin. `None` for the other fixed diagnostics, which keep
-/// the relay's 15 seconds.
-pub fn toolkit_seconds(command_id: &str, args: &[String]) -> Option<u64> {
-    if command_id == "hardware.inventory" {
-        return Some(crate::runner::INVENTORY_TIME.as_secs() + TOOLKIT_MARGIN_SECONDS);
-    }
-    let tool = toolkit_tool(command_id)?;
-    let parsed = tools::Args::parse(args, tool.usage).ok()?;
-    let seconds = match bound(tool.name)? {
-        Bound::Fixed(seconds) => seconds,
-        Bound::Flag(flag, default) => parsed
-            .value(flag)
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(default),
-        Bound::Switch(flag, on, off) => {
-            if parsed.switch(flag) {
-                on
-            } else {
-                off
-            }
-        }
-    };
-    Some(seconds.saturating_add(TOOLKIT_MARGIN_SECONDS))
-}
-
-/// The deadline as the operator's catalog states it.
-pub fn toolkit_deadline_text(name: &str) -> Option<String> {
-    let margin = TOOLKIT_MARGIN_SECONDS;
-    Some(match bound(name)? {
-        Bound::Fixed(seconds) => format!("deadline {} s", seconds + margin),
-        Bound::Flag(flag, default) => format!(
-            "deadline the {flag} value plus {margin} s ({} s by default)",
-            default + margin
-        ),
-        Bound::Switch(flag, on, off) => format!(
-            "deadline {} s, or {} s with {flag}",
-            off + margin,
-            on + margin
-        ),
-    })
-}
-
-/// Checks a command's typed arguments: a toolkit tool's against its usage flags; the
-/// fixed diagnostics take none.
-pub fn check_arguments(command_id: &str, args: &[String]) -> Result<(), String> {
-    match toolkit_tool(command_id) {
-        Some(tool) => tools::check_remote(tool, args),
-        None if args.is_empty() => Ok(()),
-        None => Err(format!("{command_id} takes no arguments")),
-    }
+    support_wire::catalog::toolkit_spec(command_id).and_then(|spec| tools::find(spec.name))
 }
 
 /// A toolkit result as uploaded: text lines, no other control characters.
@@ -563,14 +463,9 @@ impl<'a> FixtureOperatorAdapter<'a> {
     pub fn command_catalog(&self) -> &'static [&'static str] {
         static CATALOG: OnceLock<Vec<&'static str>> = OnceLock::new();
         CATALOG.get_or_init(|| {
-            let fixed = [
-                "os.version",
-                "memory.total",
-                "disk.free",
-                "hardware.inventory",
-            ];
+            let fixed = support_wire::catalog::FIXED_COMMANDS.iter().copied();
             fixed
-                .into_iter()
+                .chain([support_wire::catalog::INVENTORY_COMMAND])
                 .chain(toolkit_commands().iter().copied())
                 .collect()
         })
@@ -860,11 +755,10 @@ mod tests {
     fn every_toolkit_tool_has_a_deadline_from_its_own_bound() {
         for tool in tools::TOOLS {
             assert!(
-                bound(tool.name).is_some(),
+                toolkit_deadline_text(tool.name).is_some(),
                 "{} has no row in TOOLKIT_BOUNDS",
                 tool.name
             );
-            assert!(toolkit_deadline_text(tool.name).is_some());
         }
         let secs = |id: &str, args: &[&str]| toolkit_seconds(id, &strings(args));
         assert_eq!(secs("hardware.inventory", &[]), Some(35));

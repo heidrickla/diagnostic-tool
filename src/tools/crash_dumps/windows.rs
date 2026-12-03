@@ -653,6 +653,26 @@ impl Machine for Windows {
         ))
     }
 
+    fn clock_sample(&self) -> Result<(u64, u64), String> {
+        use windows_sys::Win32::{
+            Foundation::FILETIME,
+            System::SystemInformation::{GetSystemTimePreciseAsFileTime, GetTickCount64},
+        };
+
+        let mut now = FILETIME::default();
+        // SAFETY: the output points to a valid FILETIME, and the uptime call takes no arguments.
+        let uptime_ms = unsafe {
+            GetSystemTimePreciseAsFileTime(&mut now);
+            GetTickCount64()
+        };
+        let now = (u64::from(now.dwHighDateTime) << 32) | u64::from(now.dwLowDateTime);
+        Ok((now, uptime_ms))
+    }
+
+    fn clock_step_total(&self, boot_stamp: u64) -> Result<u64, String> {
+        crate::events::clock_steps::read(boot_stamp)
+    }
+
     fn expand(&self, text: &str) -> Result<String, String> {
         // As ExpandEnvironmentStrings: a %NAME% that is not set stays as written.
         let parts: Vec<&str> = text.split('%').collect();
@@ -1230,7 +1250,7 @@ mod tests {
     /// the end); run on the test machine. Measures what a transaction holding a value does
     /// to a writer outside it, and what its commit does after such a write.
     #[test]
-    #[ignore]
+    #[ignore = "writes to the live Windows registry on a test machine"]
     fn live_registry_transaction_against_another_writer() {
         const KEY: &str = r"Software\DiagnosticToolTest\r4-tx";
         let hive = Hive::CurrentUser;
@@ -1293,7 +1313,7 @@ mod tests {
     /// another writer until the commit, the committed value is what is compared, and a
     /// change made before the swap is seen and kept.
     #[test]
-    #[ignore]
+    #[ignore = "writes to the live Windows registry on a test machine"]
     fn live_registry_swap_is_one_operation() {
         const KEY: &str = r"Software\DiagnosticToolTest\r4-swap";
         let hive = Hive::CurrentUser;

@@ -40,15 +40,40 @@ const UNBOUNDED: usize = 0x5348;
 
 /// Writes every screenshot into the folder named in `args`; the process's exit code.
 pub fn run(args: &[String]) -> i32 {
-    let [folder] = args else {
-        eprintln!("usage: DiagnosticTool.exe --screenshots <folder>");
-        return 2;
+    let (folder, probe) = match args {
+        [folder] => (folder, None),
+        [folder, flag]
+            if matches!(
+                flag.as_str(),
+                "--probe-usb-port" | "--probe-support-monitor"
+            ) =>
+        {
+            (folder, Some(flag.clone()))
+        }
+        _ => {
+            eprintln!("usage: DiagnosticTool.exe --screenshots <folder>");
+            return 2;
+        }
     };
     let folder = PathBuf::from(folder);
     diagnostics::live::forbid();
     let worker = std::thread::Builder::new()
         .name("screenshots".into())
-        .spawn(move || on_own_desktop(|| take_all(&folder)));
+        .spawn(move || {
+            match probe.as_deref() {
+                Some("--probe-usb-port") => {
+                    let _ = diagnostics::tools::drives::usb_port::UsbPort::discover(0);
+                }
+                Some("--probe-support-monitor") => {
+                    let _ = diagnostics::tools::cpu_memory::monitor::run_support(
+                        &mut |_| {},
+                        &std::sync::atomic::AtomicBool::new(false),
+                    );
+                }
+                _ => {}
+            }
+            on_own_desktop(|| take_all(&folder))
+        });
     let (outcome, desktop) = match worker.map(std::thread::JoinHandle::join) {
         Ok(Ok(done)) => done,
         Ok(Err(_)) => (
@@ -80,7 +105,14 @@ pub fn run(args: &[String]) -> i32 {
             1
         }
         Err(why) => {
-            eprintln!("screenshots: {why}");
+            if reached.is_empty() {
+                eprintln!("screenshots: {why}");
+            } else {
+                eprintln!(
+                    "screenshots: these were read from this PC: {}",
+                    reached.join(", ")
+                );
+            }
             1
         }
     }
@@ -200,6 +232,17 @@ fn take_each(folder: &Path) -> Result<Vec<String>, String> {
         "start",
         capture_modal(std::ptr::null_mut(), &start_screen()),
     )?;
+    save(
+        "support-start",
+        capture_modal(
+            std::ptr::null_mut(),
+            &crate::consent_for(
+                true,
+                diagnostics::site::GENERIC_OPERATOR,
+                crate::heading_for(diagnostics::site::GENERIC_OPERATOR_FIRST),
+            ),
+        ),
+    )?;
     let main = crate::app::open_finished(data::session(), data::report_path())
         .ok_or("the main window did not open")?;
     pump();
@@ -297,6 +340,20 @@ fn take_each(folder: &Path) -> Result<Vec<String>, String> {
         }),
     )?;
     unsafe { DestroyWindow(main) };
+    pump();
+    use crate::app::SupportPreview;
+    for (name, preview) in [
+        ("support-busy", SupportPreview::Busy(data::SUPPORT_WORDS)),
+        ("support-connected", SupportPreview::Connected),
+    ] {
+        let window = crate::app::open_support_preview(data::support_session(), preview)
+            .ok_or("the support window did not open")?;
+        pump();
+        let image = capture(window);
+        unsafe { DestroyWindow(window) };
+        pump();
+        save(name, image)?;
+    }
     Ok(written)
 }
 

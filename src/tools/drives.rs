@@ -17,6 +17,7 @@ pub mod read_check;
 pub mod sat;
 pub mod sct;
 pub mod speed;
+pub mod usb_port;
 
 use health::{Assessment, Disk, Health};
 
@@ -33,15 +34,7 @@ pub fn elevated() -> Option<bool> {
 }
 
 pub const TOOL: Tool = Tool {
-    name: "drives",
-    summary: "drive health from NVMe and SMART data: wear, media errors, temperature",
-    usage: "\
-Usage: toolkit drives
-  Lists each physical disk (bus, model, firmware, size, SSD or HDD, drive letters) with
-  the drive's own health data: the NVMe health log, or SMART attributes on SATA drives
-  and on USB drives whose adapter passes them (those need administrator rights), Windows'
-  temperature reading and failure prediction, and the problems found in them. Finishes
-  within 20 seconds.",
+    spec: &support_wire::catalog::DRIVES,
     run,
 };
 
@@ -579,7 +572,7 @@ mod tests {
 
     /// Prints what the drive window reads about each disk on this PC; run with --ignored.
     #[test]
-    #[ignore]
+    #[ignore = "queries the drives attached to the live Windows system"]
     fn live_details_of_this_pc() {
         let gathered = gather(Instant::now() + Duration::from_secs(12));
         println!("elevated: {:?}", elevated());

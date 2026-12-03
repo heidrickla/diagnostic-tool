@@ -14,6 +14,7 @@ use diagnostics::tools::drives::bytes_text;
 use diagnostics::tools::drives::details::{self, Grade};
 use diagnostics::tools::drives::health::Disk;
 use diagnostics::ui_layout::{grid, Rect};
+use support_wire::recovery::{RecoveryProgress, RecoveryRunState, RecoverySource};
 use windows_sys::Win32::Foundation::{GetLastError, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::HDC;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_CLOSE};
@@ -174,11 +175,22 @@ pub fn key_of(choice: &SourceChoice) -> String {
 /// Opens the recovery window for `choice` and brings it forward. These are this process's
 /// only windows; the process ends with the last of them.
 pub fn open_main(choice: SourceChoice) {
+    open_with_provenance(choice, true);
+}
+
+pub fn open_forwarded(choice: SourceChoice) {
+    open_with_provenance(choice, false);
+}
+
+fn open_with_provenance(choice: SourceChoice, commandable: bool) {
     let key = key_of(&choice);
     toolwin::open(std::ptr::null_mut(), &key, || {
         Box::new(RecoveryView::new(choice))
     });
     toolwin::end_process_with(KEY);
+    if commandable {
+        toolwin::mark_commandable(&key);
+    }
     if let Some(window) = toolwin::window_of(&key) {
         toolwin::raise(window);
     }
@@ -460,6 +472,73 @@ impl RecoveryView {
 }
 
 impl Page for RecoveryView {
+    fn channel_open_tool(&mut self, hwnd: HWND, tool: &str) -> Result<u64, String> {
+        let (button, key) = match tool {
+            "rescue-image" => (IMAGE, "rescue-image".to_string()),
+            "rescue-copy" => (COPY, "rescue-copy".to_string()),
+            "recover-files" => (RECOVER, format!("recover-files:{:?}", self.read_from)),
+            "find-by-type" => (BY_TYPE, format!("files-by-type:{:?}", self.read_from)),
+            "image-as-drive" => (AS_DRIVE, "image-as-drive".to_string()),
+            "unlock-bitlocker" => (
+                BITLOCKER,
+                format!("bitlocker:{}", self.disk_number().unwrap_or(0)),
+            ),
+            "migrate-files" => (MIGRATE, "customer-files".to_string()),
+            "check-files" => (CHECK, "file-check".to_string()),
+            "write-image" => (WRITE, "write-image".to_string()),
+            _ => return Err("The recovery window does not know that tool.".into()),
+        };
+        if !self.tool_rows().iter().any(|(id, _, _)| *id == button) {
+            return Err("That tool is not available for this source.".into());
+        }
+        self.command(hwnd, button, 0);
+        toolwin::channel_id_of(&key).ok_or_else(|| "The tool window could not be opened.".into())
+    }
+
+    fn channel_progress(&self) -> RecoveryProgress {
+        RecoveryProgress {
+            run_state: RecoveryRunState::Ready,
+            ..Default::default()
+        }
+    }
+
+    fn channel_source(&self) -> Option<RecoverySource> {
+        Some(match &self.choice {
+            SourceChoice::Disk(number) => RecoverySource {
+                disk_number: Some(*number),
+                ..Default::default()
+            },
+            SourceChoice::Image(path) => RecoverySource {
+                image_path: Some(path.to_string_lossy().as_ref().into()),
+                ..Default::default()
+            },
+            SourceChoice::Volume { path, .. } => RecoverySource {
+                image_path: Some(path.as_str().into()),
+                ..Default::default()
+            },
+        })
+    }
+
+    fn channel_command(
+        &mut self,
+        hwnd: HWND,
+        request: &crate::command_channel::Request,
+    ) -> Result<&'static str, String> {
+        if request.verb != "close" {
+            return Err("This window does not take that command.".into());
+        }
+        let status = toolwin::channel_status();
+        if toolwin::owned_tool_running(hwnd, &status) {
+            return Err("Stop the run before closing this window.".into());
+        }
+        if toolwin::has_owned_tools(hwnd) {
+            return Err("Close the other recovery tools before closing this window.".into());
+        }
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        Ok("accepted")
+    }
     fn title(&self) -> String {
         TITLE.into()
     }
@@ -750,6 +829,66 @@ impl Page for RecoveryView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_opens_a_tool_and_returns_its_commandable_window() {
+        let choice = SourceChoice::Image(PathBuf::from(r"C:\command-tool-source.img"));
+        let key = key_of(&choice);
+        toolwin::open(std::ptr::null_mut(), &key, || {
+            Box::new(RecoveryView::new(choice))
+        });
+        toolwin::mark_commandable(&key);
+        let main = toolwin::window_of(&key).unwrap();
+        let main_id = toolwin::channel_id_of(&key).unwrap();
+        let request = crate::command_channel::parse(
+            format!(r#"{{"v":1,"id":1,"verb":"open-tool check-files","window":{main_id}}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+        let reply = toolwin::channel_command(&request).unwrap();
+        let tool_id = reply["window"].as_u64().unwrap();
+        let status = toolwin::channel_status();
+        assert!(status["windows"].as_array().unwrap().iter().any(|window| {
+            window["id"] == tool_id
+                && window["kind"] == "file-check"
+                && window["commandable"] == true
+        }));
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(
+                toolwin::window_of("file-check").unwrap(),
+            );
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(main);
+        }
+    }
+
+    #[test]
+    fn another_recovery_main_window_does_not_block_close() {
+        let first = SourceChoice::Image(PathBuf::from(r"C:\first-source.img"));
+        let second = SourceChoice::Image(PathBuf::from(r"C:\second-source.img"));
+        let first_key = key_of(&first);
+        let second_key = key_of(&second);
+        toolwin::open(std::ptr::null_mut(), &first_key, || {
+            Box::new(RecoveryView::new(first))
+        });
+        toolwin::open(std::ptr::null_mut(), &second_key, || {
+            Box::new(RecoveryView::new(second))
+        });
+        let first_hwnd = toolwin::window_of(&first_key).unwrap();
+        let second_hwnd = toolwin::window_of(&second_key).unwrap();
+        let id = toolwin::channel_id_of(&first_key).unwrap();
+        let request = crate::command_channel::parse(
+            format!(r#"{{"v":1,"id":1,"verb":"close","window":{id}}}"#).as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            toolwin::channel_command(&request).unwrap()["result"],
+            "accepted"
+        );
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(first_hwnd);
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(second_hwnd);
+        }
+    }
 
     /// Every tool has one row, in the same order for a drive and an image, each caption
     /// ending in "…" and each description a sentence.

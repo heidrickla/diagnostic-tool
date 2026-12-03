@@ -1,0 +1,46 @@
+{
+  "body": {
+    "generation": "77777777777777777777777777777777",
+    "session_id": "11111111111111111111111111111111",
+    "type": "view_snapshot",
+    "version": 2,
+    "view": {
+      "buttons": [
+        {
+          "action": "ui.hardware.copy",
+          "caption": "Copy all",
+          "enabled": true
+        }
+      ],
+      "heading": "Hardware at a glance",
+      "intro": "Reported by Windows.",
+      "sections": [
+        {
+          "heading": "Memory modules",
+          "items": [
+            {
+              "item": "pair",
+              "label": "Slot A1",
+              "value": "16 GB DDR4 3200"
+            },
+            {
+              "item": "para",
+              "text": "Two slots are empty."
+            }
+          ]
+        }
+      ],
+      "sections_page": {
+        "offset": 0,
+        "total": 1
+      },
+      "title": "Hardware - Diagnostic Tool",
+      "window": "hardware"
+    }
+  },
+  "ch": "view",
+  "v": [
+    1,
+    0
+  ]
+}

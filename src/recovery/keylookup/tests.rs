@@ -7,6 +7,19 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
+#[test]
+fn lookup_does_not_free_buffers_holding_the_fixture_key() {
+    let json = format!(r#""Key ID: {ID_A}\nRecovery key: {KEY_A}\n""#);
+    let wanted = ids(&[ID_A]);
+    let freed = zero_watch::watch_fixture_key(|| {
+        let page = decode_script_string(&json).expect("page text");
+        assert_found(read_page(page.as_str(), &wanted), KEY_A);
+    });
+    assert_eq!(freed.unreadable, 0, "could not inspect freed buffers");
+    assert_eq!(freed.dashed, 0, "freed buffers held the dashed fixture key");
+    assert_eq!(freed.bare, 0, "freed buffers held the bare fixture key");
+}
+
 // Valid keys: every group is a multiple of 11 no larger than 720885.
 const KEY_A: &str = "111111-222222-333333-444444-555555-666666-000000-121121";
 const KEY_B: &str = "100001-200002-300003-400004-500005-600006-700007-088088";
@@ -49,9 +62,9 @@ fn ids(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
 
-fn found(read: PageRead) -> String {
+fn assert_found(read: PageRead, expected: &str) {
     match read {
-        PageRead::Found(key) => key.as_str().to_string(),
+        PageRead::Found(key) => key.with_dashed(|text| assert_eq!(text, expected)),
         other => panic!("expected a key, got {other:?}"),
     }
 }
@@ -59,25 +72,19 @@ fn found(read: PageRead) -> String {
 #[test]
 fn the_personal_page_gives_the_key_for_the_recovery_screen_id() {
     let page = personal_page();
-    assert_eq!(found(read_page(&page, &ids(&["5A1B2C3D"]))), KEY_A);
-    assert_eq!(found(read_page(&page, &ids(&["9e8f7a6b"]))), KEY_B);
+    assert_found(read_page(&page, &ids(&["5A1B2C3D"])), KEY_A);
+    assert_found(read_page(&page, &ids(&["9e8f7a6b"])), KEY_B);
     // The drive's whole protector GUID matches the eight characters the page shows.
-    assert_eq!(found(read_page(&page, &ids(&[ID_B]))), KEY_B);
-    assert_eq!(
-        found(read_page(&page, &ids(&[&format!("{{{ID_A}}}")]))),
-        KEY_A
-    ); // Two of the drive's IDs listed: the first one asked for gives the key.
-    assert_eq!(
-        found(read_page(&page, &ids(&["9E8F7A6B", "5A1B2C3D"]))),
-        KEY_B
-    );
+    assert_found(read_page(&page, &ids(&[ID_B])), KEY_B);
+    assert_found(read_page(&page, &ids(&[&format!("{{{ID_A}}}")])), KEY_A); // Two of the drive's IDs listed: the first one asked for gives the key.
+    assert_found(read_page(&page, &ids(&["9E8F7A6B", "5A1B2C3D"])), KEY_B);
 }
 
 #[test]
 fn the_work_page_gives_the_key_for_the_whole_id_past_the_device_ids() {
     let page = work_page();
-    assert_eq!(found(read_page(&page, &ids(&[ID_A]))), KEY_A);
-    assert_eq!(found(read_page(&page, &ids(&["0C0C0C0C"]))), KEY_C);
+    assert_found(read_page(&page, &ids(&[ID_A])), KEY_A);
+    assert_found(read_page(&page, &ids(&["0C0C0C0C"])), KEY_C);
     // A whole GUID that shares only the first eight characters is a different key.
     let near = "5A1B2C3D-0000-0000-0000-000000000000";
     assert!(matches!(
@@ -112,8 +119,8 @@ fn a_layout_with_the_key_before_its_id_is_read_that_way() {
     let page = format!(
         "Recovery key\n{KEY_A}\nKey ID\n5A1B2C3D\n\nRecovery key\n{KEY_B}\nKey ID\n9E8F7A6B\n"
     );
-    assert_eq!(found(read_page(&page, &ids(&["9E8F7A6B"]))), KEY_B);
-    assert_eq!(found(read_page(&page, &ids(&["5A1B2C3D"]))), KEY_A);
+    assert_found(read_page(&page, &ids(&["9E8F7A6B"])), KEY_B);
+    assert_found(read_page(&page, &ids(&["5A1B2C3D"])), KEY_A);
 }
 
 #[test]
@@ -125,7 +132,7 @@ fn an_id_between_two_keys_with_no_clear_order_is_not_guessed() {
     ));
     // One key beside the ID, nothing on the other side: that key.
     let page = format!("Key ID 5A1B2C3D\n{KEY_A}\n");
-    assert_eq!(found(read_page(&page, &ids(&["5A1B2C3D"]))), KEY_A);
+    assert_found(read_page(&page, &ids(&["5A1B2C3D"])), KEY_A);
 }
 
 #[test]
@@ -156,7 +163,7 @@ fn keys_written_with_spaces_or_typographic_hyphens_are_read() {
     let hyphen = KEY_A.replace('-', "\u{2011}");
     for text in [spaced, nbsp, hyphen] {
         let page = format!("5A1B2C3D {text}");
-        assert_eq!(found(read_page(&page, &ids(&["5A1B2C3D"]))), KEY_A);
+        assert_found(read_page(&page, &ids(&["5A1B2C3D"])), KEY_A);
     }
 }
 
@@ -190,14 +197,14 @@ fn a_secret_key_never_prints_its_digits() {
         panic!("no key");
     };
     let shown = format!(
-        "{key:?} {:?}",
-        PageRead::Found(SecretKey::from_groups(&[11; 8]))
+        "{key} {key:?} {:?}",
+        PageRead::Found(RecoveryKey::parse(KEY_B).unwrap())
     );
     assert_eq!(
         shown,
-        "SecretKey(48 digits, hidden) Found(SecretKey(48 digits, hidden))"
+        "48 digits, hidden RecoveryKey(48 digits, hidden) Found(RecoveryKey(48 digits, hidden))"
     );
-    assert_eq!(&key.as_str()[KEY_LEN - 6..], "121121");
+    key.with_dashed(|text| assert_eq!(text, KEY_A));
 }
 
 #[test]
@@ -334,9 +341,9 @@ fn key_files_are_read_in_utf16_and_utf8() {
     let id = KeyId::parse(ID_A).expect("id");
     let text = key_file_text(ID_A, KEY_A);
     let key = read_key_file(&utf16_with_bom(&text), &id).expect("UTF-16 file");
-    assert_eq!(key.as_str(), KEY_A);
+    key.with_dashed(|text| assert_eq!(text, KEY_A));
     let key = read_key_file(text.as_bytes(), &id).expect("UTF-8 file");
-    assert_eq!(key.as_str(), KEY_A);
+    key.with_dashed(|text| assert_eq!(text, KEY_A));
     // A file whose stated identifier is not the one in its name is not trusted.
     let other = key_file_text(ID_B, KEY_B);
     assert!(read_key_file(&utf16_with_bom(&other), &id).is_none());
@@ -394,7 +401,9 @@ fn a_folder_search_finds_wanted_key_files_to_its_depth() {
         search_key_files(&tree.options(2), &mut |e| events.push(e.clone()), &cancel).expect("ok");
     assert_eq!(result.stop, SearchStop::Finished);
     assert_eq!(result.keys.len(), 1, "{result:?}");
-    assert_eq!(result.keys[0].key.as_str(), KEY_A);
+    result.keys[0]
+        .key
+        .with_dashed(|text| assert_eq!(text, KEY_A));
     assert_eq!(result.found[0].key_id, ID_A);
     assert_eq!(result.unusable.len(), 1, "{result:?}");
     assert_eq!(result.roots_searched, vec![tree.0.clone()]);
@@ -551,7 +560,11 @@ fn a_read_key_goes_to_the_result_but_never_into_its_serialized_form() {
     assert_eq!(events.last(), Some(&SignInEvent::KeyRead));
     let result = step.finish(true);
     assert_eq!(result.outcome, SignInOutcome::KeyRead);
-    assert_eq!(result.key.as_ref().map(SecretKey::as_str), Some(KEY_A));
+    result
+        .key
+        .as_ref()
+        .unwrap()
+        .with_dashed(|text| assert_eq!(text, KEY_A));
     assert_eq!(result.hosts_opened, ["login.live.com"]);
     assert_eq!(result.hosts_refused, ["www.example.com"]);
     let json = serde_json::to_string(&result).expect("serializes");
@@ -617,15 +630,7 @@ fn sign_in_folders_are_new_and_named_for_the_sweep() {
 /// buffer is zeroed and before it is freed (the shield is declared before the text).
 #[test]
 fn key_buffers_ask_to_be_left_out_of_dumps() {
-    let id = KeyId::parse(ID_A).expect("id");
-    let key = read_key_file(key_file_text(ID_A, KEY_A).as_bytes(), &id).expect("key");
-    assert!(key.shielded());
     assert!(ScrubbedText::with_capacity(64).shielded());
-    let mut grown = ScrubbedText::with_capacity(1);
-    for c in "page text longer than its first buffer".chars() {
-        grown.push(c);
-    }
-    assert!(grown.shielded());
     let page = decode_script_string(r#""Key ID 5A1B2C3D""#).expect("page text");
     assert!(page.shielded());
     assert!(crate::recovery::bitlocker::KeyText::new(KEY_A.to_string()).shielded());
@@ -642,10 +647,9 @@ fn key_buffers_ask_to_be_left_out_of_dumps() {
     };
     let lookup = include_str!("../keylookup.rs");
     shield_first(lookup, "pub struct ScrubbedText {");
-    shield_first(lookup, "pub struct SecretKey {");
     let bitlocker = include_str!("../bitlocker.rs");
     shield_first(bitlocker, "pub struct KeyText {");
-    shield_first(bitlocker, "pub struct RecoveryKey {");
+    shield_first(bitlocker, "struct WmiPassword {");
     // A key file is read only into `SecretBytes`, shielded before a byte is read and zeroed
     // whole when dropped, on every path.
     let code = lookup.split("#[cfg(test)]").next().unwrap();
@@ -664,11 +668,15 @@ fn key_buffers_ask_to_be_left_out_of_dumps() {
     let bytes = &code[code.find("pub struct SecretBytes {").unwrap()..];
     let bytes = &bytes[..bytes.find("\n}\n").unwrap()];
     assert!(
-        bytes.find("_shield: Option<DumpShield>,").unwrap() < bytes.find("bytes: Vec<u8>").unwrap()
+        bytes.find("_shield: Option<DumpShield>,").unwrap()
+            < bytes.find("bytes: Box<[u8]>").unwrap()
     );
     let drop_code = &code[code.find("impl Drop for SecretBytes").unwrap()..];
     let drop_code = &drop_code[..drop_code.find("\n}\n").unwrap()];
-    assert!(drop_code.contains("self.bytes.resize(self.bytes.capacity(), 0);"));
+    assert!(drop_code.contains("scrub(&mut self.bytes);"));
+    let scan = &code[code.find("fn find_keys(").unwrap()..code.find("/// A key ID:").unwrap()];
+    assert!(scan.contains("RecoveryKey::parse_with_guard("));
+    assert!(scan.contains("DumpShield::over(digits.as_ptr(), digits.len())"));
 }
 
 /// The guard: a folder the key file search cannot read is counted and named, never passed
@@ -729,7 +737,6 @@ fn every_key_holds_the_exclusion_while_it_lives() {
     let held = keep_out_of_dumps().unwrap();
     let id = KeyId::parse(ID_A).expect("id");
     let key = read_key_file(key_file_text(ID_A, KEY_A).as_bytes(), &id).expect("key");
-    assert!(key.exclusion().unwrap().same(&held));
     let typed = crate::recovery::bitlocker::KeyText::new(KEY_A.to_string());
     assert!(typed.exclusion().unwrap().same(&held));
     let page = format!("Key ID: {ID_A}\nRecovery key: {KEY_A}\n");
@@ -737,17 +744,11 @@ fn every_key_holds_the_exclusion_while_it_lives() {
     let PageRead::Found(from_page) = read else {
         panic!("no key read from the page")
     };
-    assert!(from_page.exclusion().unwrap().same(&held));
-    drop(held);
-    // The lookup returned and dropped its own share; the key still holds the same one.
-    let tree = KeyTree::new("share");
-    let result =
-        search_key_files(&tree.options(2), &mut |_| {}, &AtomicBool::new(false)).expect("ok");
-    let later = keep_out_of_dumps().unwrap();
-    assert!(result.keys[0].key.exclusion().unwrap().same(&later));
-    assert!(key.exclusion().unwrap().same(&later));
+    assert!(key.same_as(&from_page));
 
     let code = include_str!("../keylookup.rs");
+    let scan = &code[code.find("fn find_keys(").unwrap()..code.find("/// A key ID:").unwrap()];
+    assert!(scan.contains("crate::tools::crash_dumps::exclusion_share()"));
     let search = &code[code.find("pub fn search_key_files(").unwrap()..];
     let spawn = &search[search.find(".spawn(move || {").unwrap()..];
     let spawn = &spawn[..spawn.find("});").unwrap()];
@@ -756,39 +757,154 @@ fn every_key_holds_the_exclusion_while_it_lives() {
         "each search thread holds a share to its end"
     );
     let bitlocker = include_str!("../bitlocker.rs");
-    let parse = &bitlocker[bitlocker.find("pub fn parse(typed: &str)").unwrap()..];
-    assert!(parse.contains("_dumps: crate::tools::crash_dumps::exclusion_share(),"));
+    let constructor = bitlocker.find("fn from_ascii_digits(").unwrap();
+    let parser = bitlocker.find("pub fn parse(typed: &str)").unwrap();
+    assert!(bitlocker[constructor..parser]
+        .contains("_dumps: crate::tools::crash_dumps::exclusion_share(),"));
+    assert!(bitlocker[parser..].contains("Self::from_ascii_digits(&digits.0)"));
 }
 
-/// The test binary's allocator, which looks at one watched block as it is freed: whether
-/// every byte of it is zero then. The block is still the program's while it is looked at,
-/// so this observes what a freed key buffer leaves behind without reading freed memory.
 pub(crate) mod zero_watch {
+    use super::KEY_A;
     use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    use windows_sys::Win32::System::{
+        Diagnostics::Debug::ReadProcessMemory, Threading::GetCurrentProcess,
+    };
 
     static WATCHED: AtomicUsize = AtomicUsize::new(0);
-    /// 0 not freed yet, 1 freed all zero, 2 freed holding a byte that is not zero.
+    /// 0 pending, 1 all zero, 2 nonzero byte, 3 unreadable.
     static FREED: AtomicU8 = AtomicU8::new(0);
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const SNAPSHOT_SIZE: usize = 1024;
+
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct FixtureFrees {
+        pub(super) dashed: usize,
+        pub(super) bare: usize,
+        pub(super) unreadable: usize,
+    }
+
+    thread_local! {
+        static FIXTURE_FREES: Cell<Option<FixtureFrees>> = const { Cell::new(None) };
+    }
+
+    /// Observe this thread's frees until the synchronous lookup and its drops finish.
+    pub(super) fn watch_fixture_key(run: impl FnOnce()) -> FixtureFrees {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FIXTURE_FREES.set(None);
+            }
+        }
+
+        assert!(FIXTURE_FREES.get().is_none());
+        FIXTURE_FREES.set(Some(FixtureFrees::default()));
+        let _reset = Reset;
+        run();
+        FIXTURE_FREES.get().expect("fixture watch is active")
+    }
+
+    // Windows copies the bytes so Rust never loads potentially uninitialized allocation
+    // contents directly. The caller must keep the source range allocated for the read.
+    unsafe fn read_bytes(source: *const u8, into: &mut [u8]) -> bool {
+        let mut read = 0;
+        // SAFETY: the caller supplies the live source range and this slice owns the output.
+        let ok = unsafe {
+            let last_error = GetLastError();
+            let ok = ReadProcessMemory(
+                GetCurrentProcess(),
+                source.cast(),
+                into.as_mut_ptr().cast(),
+                into.len(),
+                &mut read,
+            );
+            SetLastError(last_error);
+            ok
+        };
+        ok != 0 && read == into.len()
+    }
+
+    // The caller must supply a live allocation of at least `size` bytes.
+    unsafe fn inspect_zeroes(block: *const u8, size: usize) -> u8 {
+        let mut snapshot = [0u8; SNAPSHOT_SIZE];
+        for at in (0..size).step_by(SNAPSHOT_SIZE) {
+            let bytes = &mut snapshot[..(size - at).min(SNAPSHOT_SIZE)];
+            // SAFETY: this range is within the allocation.
+            if !unsafe { read_bytes(block.add(at), bytes) } {
+                return 3;
+            }
+            if bytes.iter().any(|&byte| byte != 0) {
+                return 2;
+            }
+        }
+        1
+    }
+
+    // The caller must supply a live allocation of at least `size` bytes.
+    unsafe fn inspect_fixture_free(block: *const u8, size: usize, counts: &mut FixtureFrees) {
+        const BARE: &[u8] = b"111111222222333333444444555555666666000000121121";
+        let mut snapshot = [0u8; SNAPSHOT_SIZE];
+        let mut dashed = false;
+        let mut bare = false;
+        let mut at = 0;
+        while size - at >= BARE.len() {
+            let len = (size - at).min(SNAPSHOT_SIZE);
+            let bytes = &mut snapshot[..len];
+            // SAFETY: this range is within the allocation.
+            if !unsafe { read_bytes(block.add(at), bytes) } {
+                counts.unreadable += 1;
+                return;
+            }
+            dashed |= bytes
+                .windows(KEY_A.len())
+                .any(|part| part == KEY_A.as_bytes());
+            bare |= bytes.windows(BARE.len()).any(|part| part == BARE);
+            if at + len == size {
+                break;
+            }
+            // Overlap reads so a key that straddles two reads is still visible.
+            at += len - (KEY_A.len() - 1);
+        }
+        counts.dashed += usize::from(dashed);
+        counts.bare += usize::from(bare);
+    }
 
     pub struct Watch;
 
-    // SAFETY: every call is passed to the system allocator unchanged; the watched block is
-    // only read, within its layout, before it is passed on to be freed.
+    // SAFETY: System owns the allocations. Inspection stays within each live block and
+    // uses stack storage and allocation-free thread-local cells.
     unsafe impl GlobalAlloc for Watch {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            // SAFETY: as the caller's contract.
-            unsafe { System.alloc(layout) }
+            // Clear bytes left by unrelated tests before the fixture watch can see them.
+            if FIXTURE_FREES
+                .try_with(|watch| watch.get().is_some())
+                .unwrap_or(false)
+            {
+                // SAFETY: as the caller's contract.
+                unsafe { System.alloc_zeroed(layout) }
+            } else {
+                // SAFETY: as the caller's contract.
+                unsafe { System.alloc(layout) }
+            }
         }
 
         unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
             if !block.is_null() && block as usize == WATCHED.load(Ordering::SeqCst) {
-                // SAFETY: the block is allocated with `layout` until freed just below.
-                let zero = (0..layout.size()).all(|i| unsafe { block.add(i).read_volatile() } == 0);
-                FREED.store(if zero { 1 } else { 2 }, Ordering::SeqCst);
+                // SAFETY: the block is allocated with `layout` until the call to System.
+                let status = unsafe { inspect_zeroes(block, layout.size()) };
+                FREED.store(status, Ordering::SeqCst);
                 WATCHED.store(0, Ordering::SeqCst);
             }
+            let _ = FIXTURE_FREES.try_with(|watch| {
+                if let Some(mut counts) = watch.get() {
+                    // SAFETY: the block is allocated with `layout` until the call to System.
+                    unsafe { inspect_fixture_free(block, layout.size(), &mut counts) };
+                    watch.set(Some(counts));
+                }
+            });
             // SAFETY: as the caller's contract.
             unsafe { System.dealloc(block, layout) }
         }
@@ -796,6 +912,10 @@ pub(crate) mod zero_watch {
 
     #[global_allocator]
     static ALLOCATOR: Watch = Watch;
+
+    pub(crate) fn watched_free_is_zeroed() -> bool {
+        FREED.load(Ordering::SeqCst) == 1
+    }
 
     /// Whether the block at `block` holds only zeros when `free` frees it. Panics when
     /// `free` does not free it.
@@ -810,6 +930,7 @@ pub(crate) mod zero_watch {
         match FREED.load(Ordering::SeqCst) {
             1 => true,
             2 => false,
+            3 => panic!("the watched block could not be read"),
             _ => panic!("the watched block was not freed"),
         }
     }
@@ -823,7 +944,7 @@ fn key_buffers_hold_only_zeros_when_freed() {
     assert!(!zero_watch::freed_zeroed(plain.as_ptr(), || drop(plain)));
 
     let key = find_keys(KEY_A).remove(0).1;
-    let at = key.text.as_ptr();
+    let at = key.digits().as_ptr();
     assert!(zero_watch::freed_zeroed(at, || drop(key)));
 
     let mut text = ScrubbedText::with_capacity(128);

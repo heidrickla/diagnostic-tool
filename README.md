@@ -13,6 +13,20 @@ Drive recovery. From a drive's health window the technician opens a recovery win
 
 A condition strip keeps the drive's condition in view during a rescue, and a run that is stopped, paused by heat or interrupted by a drive that stopped answering resumes from its map. Every window has a "?" button that opens a help pane for what the window does and what to watch for.
 
+Rescue image and Fill the gaps have a "Cycle the USB port when the drive stops answering" setting, on by default. After a drive drop, the app saves the map and releases its source handles. One cycle of the verified port waits until the source access register is empty; the window names any remaining handles or calls. The cycle resets and reconnects the USB device; most hubs keep electrical power on. The run continues when the same drive returns by its own serial. If the cycle is refused or fails, or the drive does not return within 60 seconds, the window asks for a replug. A cycle still pending after the 60 second drop deadline is not sent. Turn the setting off to wait without an automatic cycle; "Cycle the port" is available during a dropped-drive wait when a cycle remains available.
+
+The cycle is refused when the hub port or its occupant cannot be proved, another function or disk shares the device, a protected disk could be affected, or a source handle or timed call remains active. `toolkit usb-port --disk N` shows the topology and refusal reasons without cycling.
+
+## Quick start
+
+| Step | Command or action | Result |
+|---|---|---|
+| Build | `cargo build --release --locked` | `target/release/DiagnosticTool.exe` |
+| Run | double-click `DiagnosticTool.exe` and choose Start | each check shows a progress bar, then the findings PDF is saved in Documents |
+| Console tool | `toolkit space --path "C:\Users"` | the largest folders and files under that folder |
+
+Requirements, release downloads and every command are under [Requirements](#requirements) and [Download and build](#download-and-build); the source is under the [MIT license](LICENSE) and [docs/development.md](docs/development.md) is the contribution guide.
+
 ## Screenshots
 
 ![The start window](docs/screenshots/start.png)
@@ -87,6 +101,8 @@ Build from source with Rust 1.98.1, the `x86_64-pc-windows-msvc` target, Visual 
 | `cargo fmt --all --check` | formatting gate |
 | `cargo clippy --locked --workspace --all-targets -- -D warnings` | lint gate |
 | `cargo test --locked --workspace` | tests |
+| `cargo deny check advisories bans sources` | dependency advisories, bans and sources |
+| `cargo run --locked -p deny-patched` | the advisory check again with `patches/rmcp` as its crates.io release, since cargo deny skips path and git crates; `tools/deny-patched` |
 
 A release is one file, `DiagnosticTool-<version>.exe`, published with its SHA-256. Verify a download with `Get-FileHash .\DiagnosticTool-<version>.exe -Algorithm SHA256` or `sha256sum -c SHA256SUMS` and compare it with the published `SHA256SUMS`.
 
@@ -113,10 +129,12 @@ The checks are Windows version, hardware inventory (without serial numbers), Win
 | `DiagnosticTool.exe` | opens the diagnostic window |
 | `DiagnosticTool.exe --recovery --disk N` | opens the recovery window for physical drive N; the drive window's Recovery button starts it through one administrator prompt |
 | `DiagnosticTool.exe --recovery --image FILE` | opens the recovery window for a rescue image |
+| `DiagnosticTool.exe --recovery-command status` | prints the state of the elevated recovery copy's open windows as JSON |
 | `DiagnosticTool.exe --crash-dumps` | opens the crash dump settings window, elevated |
 | `DiagnosticTool.exe --recover-files --image IMAGE --to FOLDER [options]` | recovers files from an image with no window |
 | `DiagnosticTool.exe --help` | lists the options of `--recover-files` |
-| `toolkit <tool>` | read-only console tools: events, timeline, crashes, drives, startup, network, perf, battery, space, hash, drivers, updates; `toolkit help` lists them, `toolkit <tool> --help` gives a tool's options, and `--json` gives the same readings as structured fields |
+| `toolkit <tool>` | console tools, read-only except `usb-port --cycle`: events, timeline, crashes, drives, usb-port (reads the topology, and with `--cycle` resets one port), startup, network, perf, battery, space, hash, drivers, updates; `toolkit help` lists them, `toolkit <tool> --help` gives a tool's options, and `--json` gives the same readings as structured fields |
+| `toolkit space --path "C:\Users\example\AppData"` | show the largest folders and files under a folder in the local console. Use `--top` for the row limit, `--depth` for levels below the folder, `--seconds` for the scan limit, and `--json` for structured results. |
 
 `--recover-files` options:
 
@@ -130,6 +148,12 @@ The checks are Windows version, hardware inventory (without serial numbers), Win
 | `--by-type` | one folder per kind of file instead of the source's folders |
 
 The destination folder must exist, on another drive. Progress goes to standard output; exit 0 is complete, 1 is stopped or incomplete (run it again into the same folder to finish), 2 is a command line or image that could not be used. Ctrl+C stops cleanly.
+
+### Recovery command channel
+
+The elevated recovery copy accepts commands from the same user and Windows session through `DiagnosticTool.exe --recovery-command <verb> [--window ID] [--to FOLDER]`. Use `status` to find a stable window ID, then `open-tool <rescue-image|rescue-copy|recover-files|find-by-type|image-as-drive|unlock-bitlocker|migrate-files|check-files|write-image>`, `watch`, `start`, `stop`, `resume`, `cycle-port`, `fill-gaps start`, `fill-gaps stop`, `inspector open`, `inspector close`, or `close`. `open-tool` takes a commandable recovery main window ID and replies with the tool window ID. `cycle-port` takes a commandable Rescue image window waiting for its dropped drive and returns whether the one request is pending or sent. Each Rescue image status includes `port_cycle` availability, its reason when unavailable, request state, result and abandoned source calls. `watch` prints a JSON line when status changes and a heartbeat every 30 seconds; Ctrl+C ends it. The client resolves `--to` to an absolute path; every command start checks that the caller can create and remove a file in the effective folder. A linked or junction destination is refused by command even when the GUI follows it. On Windows, a quoted path ending in a backslash needs that backslash doubled, for example `--to "D:\rescue\\"`.
+
+Commands print one JSON reply; `watch` prints JSON lines. Pipe the client's output or use `Start-Process -Wait` to wait for this GUI-subsystem executable from a shell. Exit 0 means done or accepted, exit 1 means refused, exit 2 means no recovery copy answered, invalid command syntax, an unverified server, or an unknown result after a timeout, and Ctrl+C exits 130. Read status before retrying an unknown result. Stop reports `stopping` while the worker saves its map; use `status` or `watch` to see completion. An ended run reports `stopped` with its reason and `start` resumes it. A command cannot confirm an uncertain map or destination, start a forwarded window before a person starts it in the GUI, or close a running rescue.
 
 ## Site settings
 
@@ -147,14 +171,18 @@ When `update_base` and `update_public_key` are set, the window fetches a signed 
 
 ## Remote support
 
-The repository also holds an outbound support client, an HTTP relay and an MCP adapter for the technician's side. They are off in every ordinary build: the GUI's remote worker starts only in a build with the `live_support` feature and the activation marker, and the relay and adapter binaries exit disabled by default.
+The app can open an outbound WebSocket to the configured support service after you choose Start. It shows a pairing code for a new computer and gives you a Disconnect button. The support link requires a build with the `live_support` feature and the activation marker.
+
+The technician's agent reaches a session through `operator_mcp.exe`, an MCP server over stdio, configured as `operator_mcp --relay https://<relay host>`. It signs in with the technician's own Access token from Cloudflare's Access client (its `access login`), read through the client on each connect and never stored. Its tools list sessions, read the main window and hardware view, click a replica control, read the action stream, run a cataloged command, open the console, send a line, interrupt it, read its output, list and run saved scripts and set keep awake.
 
 ## Privacy
 
 | What | Where it goes |
 |---|---|
 | Windows version, hardware inventory, event logs, drive and update state, crash settings, drive health data | read locally; the report holds hardware without serial numbers, and free text from the PC passes through redaction |
-| The findings PDF and the activity record | saved on the PC, in Documents; nothing uploads them |
+| The findings PDF | saved on the PC in Documents |
+| Remote action records | filtered on the PC and sent to the support service during an activated session |
+| Remote machine identity | Windows protects the private key on the PC. The support service receives its public key and challenge signatures. |
 | Search the web in the event viewer | sends only the event's source and event id, and only when clicked |
 | A BitLocker recovery key | held in memory only, kept out of crash dumps, and never shown |
 | The update check | sends nothing about the PC, and happens only in a build with update settings |
@@ -169,6 +197,7 @@ Nothing leaves the machine except remote support in a build configured for it on
 |---|---|
 | [DESIGN.md](DESIGN.md) | architecture, consent model and how to add checks and repairs |
 | [docs/RELEASE.md](docs/RELEASE.md) | release build, checks and reproduction |
+| [docs/development.md](docs/development.md) | toolchain, checks and commit style |
 | [CHANGELOG.md](CHANGELOG.md) | changes by version |
 | [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) | dependency notices |
 

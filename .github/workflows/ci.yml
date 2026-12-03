@@ -44,14 +44,8 @@ jobs:
       - name: Release clippy
         # Code behind cfg(debug_assertions) differs in release builds; lint what ships.
         timeout-minutes: 30
-        run: cargo clippy --locked --release --workspace --bins -- -D warnings
+        run: cargo clippy --locked --release --workspace --all-targets -- -D warnings
 
       - name: Tests
         timeout-minutes: 30
-        # Hosted runners' virtual disks may report no serial number, and these three guards need
-        # the temp folder's disk to have one; they run in every local gate on real disks.
-        run: >-
-          cargo test --locked --workspace --
-          --skip an_image_source_guards_the_drive_it_was_made_from
-          --skip a_doubt_is_confirmed_and_the_source_is_refused_still
-          --skip a_drive_source_is_refused_under_a_new_number
+        run: cargo test --locked --workspace -- --show-output

@@ -30,6 +30,7 @@ use super::image::{
 };
 use super::pending::Pending;
 use super::read_limit::{LimitEvent, ReadLimit};
+use super::source_access::SourceAccess;
 use super::wait::{self, Waiter, Went};
 use super::{open_source, BlockSource, SourceChoice};
 use crate::tools::drives::device;
@@ -39,6 +40,7 @@ use crate::tools::drives::health::Disk;
 pub const OPEN_LIMIT: Duration = Duration::from_secs(30);
 /// How long one health reading may take.
 pub const HEALTH_LIMIT: Duration = Duration::from_secs(30);
+
 /// How long the health reading after a run may take; Stop no longer cuts it short.
 pub const END_LIMIT: Duration = Duration::from_secs(10);
 
@@ -170,6 +172,10 @@ impl Duties {
             book: Mutex::new(None),
             changed: Condvar::new(),
         }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.with(|book| book.closed)
     }
 
     fn with<R>(&self, f: impl FnOnce(&mut Book) -> R) -> R {
@@ -463,10 +469,41 @@ pub fn open_source_within(
     limit: Duration,
 ) -> Result<Box<dyn BlockSource>, String> {
     let what = choice.label();
-    match in_time(limit, None, move || open_source(&choice)) {
+    match bounded(limit, None, move || open_source(&choice), drop, None) {
         Waited::Done(opened) => opened,
         _ => Err(format!(
             "{what} is not answering: it did not open within {} s. Unplug it and connect it again, then try once more.",
+            limit.as_secs()
+        )),
+    }
+}
+
+/// A finder open remains counted through its worker and any returned source handles.
+pub fn open_source_within_registered(
+    choice: SourceChoice,
+    limit: Duration,
+    access: SourceAccess,
+) -> Result<Box<dyn BlockSource>, String> {
+    let what = choice.label();
+    let opening = access.enter("candidate source open")?;
+    match bounded(
+        limit,
+        None,
+        move || {
+            let mut opened = open_source(&choice);
+            if let Ok(source) = &mut opened {
+                if let Err(why) = source.bind_access(access) {
+                    opened = Err(why);
+                }
+            }
+            (opened, opening)
+        },
+        drop,
+        None,
+    ) {
+        Waited::Done((opened, _opening)) => opened,
+        _ => Err(format!(
+            "{what} is not answering: it did not open within {} s.",
             limit.as_secs()
         )),
     }
@@ -487,10 +524,20 @@ pub fn open_in_background(
 /// The recovery window's reading of a disk with its lettered volumes, within `limit`.
 pub fn read_disk_within(number: u32, limit: Duration) -> Result<Option<Disk>, String> {
     crate::live::reading("a disk's identity and health");
-    match in_time(limit, None, move || {
-        device::read_disk(number, &device::volumes_by_disk())
-    }) {
-        Waited::Done(disk) => Ok(disk),
+    let reading = SourceAccess::enter_unbound("disk health and SMART read")?;
+    match bounded(
+        limit,
+        None,
+        move || {
+            (
+                device::read_disk(number, &device::volumes_by_disk()),
+                reading,
+            )
+        },
+        drop,
+        None,
+    ) {
+        Waited::Done((disk, _reading)) => Ok(disk),
         _ => Err(format!(
             "Disk {number} did not answer within {} s.",
             limit.as_secs()
@@ -520,6 +567,32 @@ pub(crate) fn limit_said(event: LimitEvent, health: &mut HealthWatch, progress: 
     }
 }
 
+/// Releases every run-owned source handle before a dropped drive can be cycled.
+pub(crate) fn release_for_drop(
+    source: &mut dyn BlockSource,
+    current: &mut Option<Box<dyn BlockSource>>,
+    _health: &HealthWatch,
+    limit: &mut ReadLimit,
+) -> Result<(), String> {
+    let mut reasons = Vec::new();
+    if let Err(why) = limit.release_source_handles() {
+        reasons.push(why);
+    }
+    if let Some(mut back) = current.take() {
+        if let Err(why) = back.release_source_handles() {
+            reasons.push(why);
+        }
+    }
+    if let Err(why) = source.release_source_handles() {
+        reasons.push(why);
+    }
+    if reasons.is_empty() {
+        Ok(())
+    } else {
+        Err(reasons.join("; "))
+    }
+}
+
 /// A rescue image run as the window starts it: a first timed health reading, then the
 /// image and map opened, then the passes, each with the drive's read limit `limit` sets
 /// for it (put back at the end). When the drive stops answering, the run pauses with the map
@@ -539,6 +612,13 @@ pub fn rescue(
     limit: &mut ReadLimit,
     waiter: &mut Waiter,
 ) -> Ended {
+    if let Err(why) = waiter.bind_run(source, health, limit) {
+        return Ended {
+            outcome: Outcome::Failed(why),
+            map_saved: false,
+            zones_left: 0,
+        };
+    }
     let early = |outcome| Ended {
         outcome,
         map_saved: false,
@@ -547,6 +627,10 @@ pub fn rescue(
     if let Err(why) = health.throttle.check() {
         return early(Outcome::Paused(format!("Not started: {why}.")));
     }
+    let mut discovery_notice = None;
+    waiter.record_source(source.disk_number(), stop, &mut |message| {
+        discovery_notice = Some(message.to_string())
+    });
     match first_reading(health, progress) {
         Watch::Fine | Watch::Cooling => {}
         Watch::Pause(why) => return early(Outcome::Paused(why)),
@@ -589,6 +673,17 @@ pub fn rescue(
     );
     let opened = rescue.beside(log_path.file_name().unwrap_or_default());
     health.log = Some(HealthLog::start(log_path, opened).quiet(settings.health_every));
+    if let Some(message) = discovery_notice {
+        progress.events.write(
+            &Event::PortCycle {
+                result: "unavailable".into(),
+                code: None,
+                reason: message.clone(),
+            },
+            Figures::of(&rescue.map),
+        );
+        health.log_note("USB port cycle", None, message);
+    }
     health.note(rescue.map.current_pos, rescue.map.failed(), progress);
     let settings = Settings {
         health_every: health.every(settings.health_every),
@@ -626,24 +721,27 @@ pub fn rescue(
         let Outcome::Gone(why) = outcome else {
             break outcome;
         };
-        let mut health = shared.borrow_mut();
+        let _ = release_for_drop(source, &mut current, &shared.borrow(), limit);
         let went = wait::pause(
             &mut rescue,
             meant.as_ref(),
             why,
             sector,
             settings.drop_skip,
+            &mut || release_for_drop(source, &mut current, &shared.borrow(), limit),
             waiter,
             stop,
             progress,
-            &mut |kind, text| health.log_note(kind, None, text),
+            &mut |kind, text| shared.borrow_mut().log_note(kind, None, text),
             "the rescue",
         );
-        health.note(rescue.map.current_pos, rescue.map.failed(), progress);
+        shared
+            .borrow_mut()
+            .note(rescue.map.current_pos, rescue.map.failed(), progress);
         match went {
             Went::Back(back) => {
                 limit.reconnect(back.as_ref());
-                health.moved_to(back.disk_number());
+                shared.borrow_mut().moved_to(back.disk_number());
                 current = Some(back);
             }
             Went::End(outcome) => {
@@ -797,6 +895,7 @@ struct Cooling {
 /// The health watch of a rescue image: each reading is timed, and compared with the first.
 pub struct HealthWatch {
     read: Reading,
+    access: Option<SourceAccess>,
     limit: Duration,
     stop: Arc<AtomicBool>,
     /// The disk read by number, which follows the drive to a new number; None for a reader
@@ -857,6 +956,7 @@ impl HealthWatch {
     pub fn with_reader(read: Reading, limit: Duration, stop: Arc<AtomicBool>) -> Self {
         Self {
             read,
+            access: None,
             limit,
             stop,
             disk: None,
@@ -894,6 +994,28 @@ impl HealthWatch {
             self.read = Self::disk_reader(number);
             self.disk = Some(number);
         }
+    }
+
+    pub fn bind_access(&mut self, access: SourceAccess) {
+        self.access = Some(access);
+    }
+
+    fn read_within(&self, limit: Duration, stop: bool) -> Waited<Option<Disk>> {
+        let read = self.read.clone();
+        let call = match self
+            .access
+            .as_ref()
+            .map(|access| access.enter("health and SMART read"))
+        {
+            Some(Err(_)) => return Waited::Done(None),
+            Some(Ok(call)) => Some(call),
+            None => None,
+        };
+        let stopped = stop.then_some(self.stop.as_ref());
+        in_time(limit, stopped, move || {
+            let _call = call;
+            read()
+        })
     }
 
     /// How often the run asks for a reading: `every`, or the heat pause's interval while it
@@ -975,8 +1097,7 @@ impl HealthWatch {
 
     /// The reading after a run, which Stop does not cut short.
     fn last_reading(&mut self) {
-        let read = self.read.clone();
-        self.latest = match in_time(END_LIMIT, None, move || read()) {
+        self.latest = match self.read_within(END_LIMIT, false) {
             Waited::Done(Some(now)) => Some(Ok(now)),
             Waited::Done(None) => Some(Err("Windows no longer lists the drive".into())),
             _ => Some(Err(format!("no answer within {} s", END_LIMIT.as_secs()))),
@@ -997,8 +1118,7 @@ impl HealthWatch {
     /// One reading for Fill the gaps: the drive's sector counts, compared by the caller,
     /// not with the rule that pauses a rescue. Kept for the log like every reading.
     pub fn wear(&mut self) -> WearReading {
-        let read = self.read.clone();
-        let waited = in_time(self.limit, Some(&self.stop), move || read());
+        let waited = self.read_within(self.limit, true);
         // Kept as scheduled; a reading that ends the step is kept Always (`keep_latest`).
         self.latest_keep = match waited {
             Waited::Done(Some(_)) => Keep::Scheduled,
@@ -1117,8 +1237,7 @@ impl HealthWatch {
                 std::thread::sleep(left.min(Duration::from_millis(100)));
             }
         }
-        let read = self.read.clone();
-        let waited = in_time(self.limit, Some(&self.stop), move || read());
+        let waited = self.read_within(self.limit, true);
         self.latest = match &waited {
             Waited::Stopped => None,
             Waited::NoAnswer => Some(Err(format!("no answer within {} s", self.limit.as_secs()))),
@@ -1291,10 +1410,130 @@ pub enum WearReading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recovery::image::{end_text, plan_with, Map, Status};
+    use crate::recovery::image::{end_text, plan, plan_with, space_of, Map, Status};
     use crate::recovery::MemDisk;
     use crate::tools::drives::health::{fixtures, parse_smart_attributes, Health};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex;
+
+    struct TrackedSource {
+        handles: Arc<AtomicUsize>,
+        open: bool,
+    }
+
+    impl TrackedSource {
+        fn new(handles: Arc<AtomicUsize>) -> Self {
+            handles.fetch_add(1, Ordering::Relaxed);
+            Self {
+                handles,
+                open: true,
+            }
+        }
+    }
+
+    impl Drop for TrackedSource {
+        fn drop(&mut self) {
+            if self.open {
+                self.handles.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl BlockSource for TrackedSource {
+        fn len(&self) -> u64 {
+            512
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_at(&mut self, _: u64, _: &mut [u8]) -> Result<(), super::super::ReadError> {
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "tracked".into()
+        }
+        fn release_source_handles(&mut self) -> Result<(), String> {
+            if self.open {
+                self.open = false;
+                self.handles.fetch_sub(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }
+        fn source_handles_open(&self) -> bool {
+            self.open
+        }
+    }
+
+    #[test]
+    fn a_drop_releases_original_and_returned_source_handles() {
+        let handles = Arc::new(AtomicUsize::new(0));
+        let mut source = TrackedSource::new(handles.clone());
+        let mut current: Option<Box<dyn BlockSource>> =
+            Some(Box::new(TrackedSource::new(handles.clone())));
+        let health = HealthWatch::with_reader(Arc::new(|| None), Duration::ZERO, Arc::default());
+        let mut limit = ReadLimit::none();
+        assert!(release_for_drop(&mut source, &mut current, &health, &mut limit).is_ok());
+        assert_eq!(handles.load(Ordering::Relaxed), 0);
+        assert!(current.is_none());
+        assert!(!source.source_handles_open());
+    }
+
+    #[test]
+    fn a_health_read_still_in_the_worker_refuses_release() {
+        let (started, entering) = mpsc::channel();
+        let (release, leaving) = mpsc::channel();
+        let leaving = Arc::new(Mutex::new(leaving));
+        let read: Reading = Arc::new(move || {
+            let _ = started.send(());
+            let _ = leaving.lock().unwrap().recv();
+            None
+        });
+        let mut health = HealthWatch::with_reader(read, Duration::from_millis(10), Arc::default());
+        let access = SourceAccess::default();
+        health.bind_access(access.clone());
+        assert!(matches!(health.wear(), WearReading::Gone(_)));
+        entering.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(access.holders(), vec!["health and SMART read"]);
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(1);
+        while !access.holders().is_empty() && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(access.holders().is_empty());
+    }
+
+    #[test]
+    fn an_unfinished_source_open_is_visible_to_the_cycle_guard() {
+        let access = SourceAccess::default();
+        let opening = access.enter("candidate source open").unwrap();
+        assert_eq!(access.holders(), vec!["candidate source open"]);
+        drop(opening);
+        assert!(access.holders().is_empty());
+    }
+
+    #[test]
+    fn late_source_keeps_the_guard_through_its_drop() {
+        struct SlowDrop(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+                self.1.recv_timeout(Duration::from_secs(1)).unwrap();
+            }
+        }
+        let access = SourceAccess::default();
+        let (started, entered) = std::sync::mpsc::channel();
+        let (release, leaving) = std::sync::mpsc::channel();
+        let opening = access.enter("candidate source open").unwrap();
+        let thread = std::thread::spawn(move || {
+            let _opening = opening;
+            drop(SlowDrop(started, leaving));
+        });
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(access.holders(), vec!["candidate source open"]);
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert!(access.holders().is_empty());
+    }
 
     /// A reading that never comes back in time, as a stalled controller gives.
     fn stalled(seconds: u64) -> Reading {
@@ -1602,6 +1841,16 @@ mod tests {
     fn every_blocking_change_call_is_bounded_and_owns_its_undo() {
         let cut = |file: &'static str| file.split("#[cfg(test)]").next().unwrap_or(file);
         let read_limit = cut(include_str!("read_limit.rs"));
+        let wait = include_str!("wait.rs");
+        every_call_bounded("wait.rs", wait, "UsbPort::discover(", &["in_time("]);
+        every_call_bounded("wait.rs", wait, "port.cycle(", &["owned("]);
+        let cycle = &wait[wait.find("fn cycle_once(").unwrap()..];
+        let cycle = &cycle[..cycle.find("\n    }\n").unwrap()];
+        assert!(cycle.contains("protected_disks(&path)"));
+        let usb = cut(include_str!("../tools/drives/usb_port.rs"));
+        every_call_bounded("usb_port.rs", usb, "UsbPort::discover(", &["in_time("]);
+        every_call_bounded("usb_port.rs", usb, "port.cycle_checked_until(", &["owned("]);
+        assert_eq!(usb.matches("handles::cycle_usb_port(").count(), 1);
         every_call_bounded("read_limit.rs", read_limit, ".command(", &["owned("]);
         // The drive's put back is one owned job, read and set together.
         let disk = &read_limit[read_limit
@@ -2124,7 +2373,7 @@ mod tests {
                     flag.store(true, Ordering::Relaxed);
                 });
             }
-            let mut plan = crate::recovery::image::plan(source.as_ref(), &folder, &stem).unwrap();
+            let mut plan = plan(source.as_ref(), &folder, &stem, space_of).unwrap();
             // A virtual disk has no serial number; the window's Resume asks, this confirms.
             plan.confirm();
             let progress = Progress::default();
@@ -2237,7 +2486,7 @@ mod tests {
         // Run A: the whole disk, photos first.
         let a = folder.join("a");
         std::fs::create_dir_all(&a).unwrap();
-        let mut plan = crate::recovery::image::plan(&source, &a, &stem).unwrap();
+        let mut plan = plan(&source, &a, &stem, space_of).unwrap();
         plan.confirm();
         let stop = Arc::new(AtomicBool::new(false));
         let progress = Progress::default();
@@ -2350,7 +2599,7 @@ mod tests {
         // Run B: stopped once the photos are read, then Fill the gaps reads the rest.
         let b = folder.join("b");
         std::fs::create_dir_all(&b).unwrap();
-        let mut plan = crate::recovery::image::plan(&source, &b, &stem).unwrap();
+        let mut plan = crate::recovery::image::plan(&source, &b, &stem, space_of).unwrap();
         plan.confirm();
         let stop = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(Progress::default());
@@ -2382,7 +2631,7 @@ mod tests {
         );
         stop.store(true, Ordering::Relaxed);
         watcher.join().unwrap();
-        let plan = crate::recovery::image::plan(&source, &b, &stem).unwrap();
+        let plan = crate::recovery::image::plan(&source, &b, &stem, space_of).unwrap();
         let unread = plan.map.len() - plan.map.count(Status::Rescued);
         eprintln!(
             "run B: {:?}; {unread} bytes left unread for Fill the gaps",

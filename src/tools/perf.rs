@@ -13,13 +13,7 @@ mod sampler;
 use sampler::{DiskReading, Proc, Sample};
 
 pub const TOOL: Tool = Tool {
-    name: "perf",
-    summary: "CPU, disk and memory use per process over a short sample",
-    usage: "\
-Usage: toolkit perf [--seconds N] [--top N]
-  --seconds N       length of the sample in seconds (default 30, 2 to 300)
-  --top N           processes listed in each ranking (default 10, 1 to 50)
-Samples every process once a second and groups them by executable name.",
+    spec: &support_wire::catalog::PERF,
     run,
 };
 

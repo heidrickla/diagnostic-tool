@@ -124,6 +124,17 @@ pub enum Event {
         seen: String,
         code: Option<u32>,
     },
+    PortCycle {
+        result: String,
+        code: Option<u32>,
+        reason: String,
+    },
+    SourceCall {
+        result: String,
+    },
+    PortCycleOutcome {
+        outcome: String,
+    },
     DriveBack {
         disk_number: Option<u32>,
         serial: Option<String>,
@@ -175,6 +186,11 @@ pub enum Event {
         image_was: String,
         now: String,
     },
+    Command {
+        from: String,
+        verb: String,
+        result: String,
+    },
 }
 
 /// The first event of a run: what reads which drive, with which settings.
@@ -224,7 +240,7 @@ struct Line<'a> {
 /// The run's event log; a clone writes to the same file. Until `start`, and after it
 /// failed, nothing is written.
 #[derive(Clone, Default)]
-pub struct EventLog(Arc<Mutex<Option<Inner>>>);
+pub struct EventLog(Arc<Mutex<Option<Inner>>>, Arc<std::sync::atomic::AtomicU64>);
 
 struct Inner {
     path: PathBuf,
@@ -239,6 +255,21 @@ struct Inner {
 }
 
 impl EventLog {
+    pub fn open_generation(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+    // GUI tests link the library in both debug and release profiles.
+    #[doc(hidden)]
+    pub fn with_lock_for_test(&self, f: impl FnOnce()) {
+        let _held = self.0.lock().unwrap();
+        f();
+    }
+    pub fn is_open(&self) -> bool {
+        self.0.lock().is_ok_and(|log| {
+            log.as_ref()
+                .is_some_and(|inner| inner.file.is_some() && inner.error.is_none())
+        })
+    }
     /// Starts the log at `path` in `opened`, a file made new or one an earlier run left,
     /// which is added to after any line left part written is cut off. The file is entered
     /// in the ledger now, whether it opened or not.
@@ -274,6 +305,7 @@ impl EventLog {
         }
         if let Ok(mut log) = self.0.lock() {
             *log = Some(inner);
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -355,6 +387,27 @@ impl EventLog {
     }
 }
 
+/// Adds a command after a run has ended, when its event log is no longer held by Progress.
+pub fn append_command(
+    file: &mut File,
+    verb: &str,
+    result: &str,
+    figures: Figures,
+) -> io::Result<()> {
+    crate::live::reading("the recovery command event log");
+    let (_, state) = whole_lines(file)?;
+    let line = serde_json::json!({
+        "time": now(), "event": "command", "from": "a command",
+        "verb": verb, "result": result, "state": state.unwrap_or("stopped"),
+        "position": figures.position, "rescued": figures.rescued,
+        "non_trimmed": figures.non_trimmed, "non_scraped": figures.non_scraped,
+        "bad": figures.bad,
+    });
+    file.write_all(serde_json::to_string(&line)?.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.flush()
+}
+
 /// The states a line can carry.
 const STATES: [&str; 5] = ["running", "paused", "stopped", "finished", "failed"];
 
@@ -404,6 +457,25 @@ fn now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_later_command_keeps_the_runs_last_state() {
+        let folder =
+            std::env::temp_dir().join(format!("diagtool-command-event-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("image.events.jsonl");
+        std::fs::write(&path, b"{\"event\":\"finished\",\"state\":\"finished\"}\n").unwrap();
+        let mut opened = File::options().read(true).write(true).open(&path).unwrap();
+        append_command(&mut opened, "inspector open", "done", Figures::default()).unwrap();
+        drop(opened);
+        let entries = lines(&path);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["event"], "command");
+        assert_eq!(entries[1]["state"], "finished");
+        assert_eq!(entries[1]["from"], "a command");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+    }
 
     fn lines(path: &Path) -> Vec<Value> {
         let text = std::fs::read_to_string(path).unwrap();

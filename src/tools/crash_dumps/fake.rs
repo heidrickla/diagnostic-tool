@@ -5,9 +5,10 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use super::machine::{
     DumpListing, FolderAccess, Hive, Key, Machine, Memory, PathKind, RawValue, Swap, Volume,
-    VolumeKind, CRASH_CONTROL, ERROR_REPORTING_SERVICE, LOCAL_DUMPS, MEMORY_MANAGEMENT,
-    REG_MULTI_SZ, REG_SZ,
+    VolumeKind, BOOT_DESCRIPTION, CRASH_CONTROL, ERROR_REPORTING_SERVICE, LOCAL_DUMPS,
+    MEMORY_MANAGEMENT, REG_MULTI_SZ, REG_SZ,
 };
+use crate::events::clock_steps::{sum_since_boot, ClockEvent};
 
 const GIB: u64 = 1 << 30;
 
@@ -45,6 +46,15 @@ pub(crate) struct Fake {
     /// Each key's last-write time by hive and lowercase path, from `clock`.
     pub(crate) stamps: BTreeMap<(Hive, String), u64>,
     pub(crate) clock: u64,
+    pub(crate) boot_stamp: Option<u64>,
+    pub(crate) stamp_unreadable: bool,
+    pub(crate) boot_stamp_unreadable: bool,
+    pub(crate) now_stamp: u64,
+    pub(crate) uptime_ms: u64,
+    pub(crate) clock_sample_unreadable: bool,
+    /// Clock changes in record order, each with its boot membership and old/new FILETIMEs.
+    pub(crate) clock_steps: Vec<(bool, u64, u64)>,
+    pub(crate) clock_log_unreadable: bool,
     /// The start time of this process cannot be read.
     pub(crate) no_start: bool,
     /// The settings files cannot be read.
@@ -59,6 +69,11 @@ fn low(text: &str) -> String {
 }
 
 impl Fake {
+    pub(crate) fn hold_for_sealed_unlock(&mut self) -> Result<(), String> {
+        super::hold::keep_out(self)?;
+        super::setup::debugger_off(self)
+    }
+
     /// The other writer's change, when it is to this value: made once, now.
     fn race(&mut self, hive: Hive, path: &str, name: &str) -> Result<(), String> {
         let Some((h, p, n, value)) = self.racer.take() else {
@@ -85,6 +100,9 @@ impl Fake {
     pub(crate) fn windows_default_without_keep() -> Self {
         let mut m = Fake {
             elevated: Some(true),
+            boot_stamp: Some(18_000_000_000),
+            now_stamp: 30_000_000_000,
+            uptime_ms: 1_200_000,
             memory: Some(Memory {
                 physical: 16 * GIB,
                 kernel: GIB,
@@ -108,6 +126,7 @@ impl Fake {
         }
         m.files.insert(low(r"C:\pagefile.sys"), 3 * GIB);
         m.dword(CRASH_CONTROL, "CrashDumpEnabled", 7);
+        m.touch(CRASH_CONTROL.hive, CRASH_CONTROL.path);
         m.expand_string(CRASH_CONTROL, "DumpFile", r"%SystemRoot%\MEMORY.DMP");
         m.expand_string(CRASH_CONTROL, "MinidumpDir", r"%SystemRoot%\Minidump");
         m.dword(CRASH_CONTROL, "Overwrite", 1);
@@ -352,12 +371,52 @@ impl Machine for Fake {
     }
 
     fn key_stamp(&self, hive: Hive, path: &str) -> Result<Option<u64>, String> {
+        if hive == BOOT_DESCRIPTION.hive && path.eq_ignore_ascii_case(BOOT_DESCRIPTION.path) {
+            if self.boot_stamp_unreadable {
+                return Err(format!("when {path} was last written could not be read"));
+            }
+            return Ok(self.boot_stamp);
+        }
+        if self.stamp_unreadable
+            && hive == CRASH_CONTROL.hive
+            && path.eq_ignore_ascii_case(CRASH_CONTROL.path)
+        {
+            return Err(format!("when {path} was last written could not be read"));
+        }
         if !self.keys.contains_key(&(hive, low(path))) {
             return Ok(None);
         }
         Ok(Some(
             self.stamps.get(&(hive, low(path))).copied().unwrap_or(0),
         ))
+    }
+
+    fn clock_sample(&self) -> Result<(u64, u64), String> {
+        if self.clock_sample_unreadable {
+            return Err("the wall clock or uptime could not be read".into());
+        }
+        Ok((self.now_stamp, self.uptime_ms))
+    }
+
+    fn clock_step_total(&self, boot_stamp: u64) -> Result<u64, String> {
+        if self.clock_log_unreadable {
+            return Err("the System log could not be read".into());
+        }
+        let steps = |this_boot| {
+            self.clock_steps
+                .iter()
+                .rev()
+                .filter(move |&&(belongs, _, _)| belongs == this_boot)
+                .map(|&(_, old, new)| ClockEvent::Step { old, new })
+        };
+        let boot = self.boot_stamp.map(|start| ClockEvent::Boot {
+            start,
+            recorded: start,
+        });
+        sum_since_boot(
+            boot_stamp,
+            steps(true).chain(boot).chain(steps(false)).map(Ok),
+        )
     }
 
     fn expand(&self, text: &str) -> Result<String, String> {

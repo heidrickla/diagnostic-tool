@@ -1,0 +1,13 @@
+{
+  "body": {
+    "session_id": "11111111111111111111111111111111",
+    "stream": "actions",
+    "through": 180,
+    "type": "catchup_ack"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

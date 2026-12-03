@@ -1,0 +1,11 @@
+{
+  "body": {
+    "through": 42,
+    "type": "journal_ack"
+  },
+  "ch": "action",
+  "v": [
+    1,
+    0
+  ]
+}

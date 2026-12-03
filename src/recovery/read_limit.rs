@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::image::Phase;
 use super::pending::Pending;
+use super::source_access::{SourceAccess, SourceHandle, SourceToken};
 use super::timed::{owned, Duty, Job, Waited, DUTIES};
 use super::{BlockSource, SourceId};
 use crate::tools::drives::device::SctDrive;
@@ -99,6 +100,8 @@ pub enum LimitEvent {
     /// Putting it back waits for the drive to answer a command before it: it is done once the
     /// drive answers, and how it ended goes in the session's change record.
     PutBackPending { tenths: u16 },
+    /// A cycle barred the put back; the journal keeps it for the next recovery start.
+    PutBackOnNextStart { tenths: u16 },
 }
 
 /// What a drive that takes its own time on a bad sector means for the rescue.
@@ -148,6 +151,10 @@ impl LimitEvent {
                 "Drive read limit: the drive has not answered yet, so its own {} is put back once it does, and the session's change record says how that ended; a power cycle also resets it.",
                 limit_text(*tenths)
             ),
+            LimitEvent::PutBackOnNextStart { tenths } => format!(
+                "Drive read limit: its own {} could not be put back during a USB port cycle; the change record is kept for the next recovery start.",
+                limit_text(*tenths)
+            ),
         }
     }
 }
@@ -155,6 +162,12 @@ impl LimitEvent {
 /// Sends one read-limit command to the drive.
 pub trait LimitControl: Send {
     fn send(&mut self, request: Request) -> Result<Option<u16>, Refusal>;
+
+    fn bind_access(&mut self, _access: SourceAccess) {}
+
+    fn release_source_handles(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// The drive's number and identity, for the next start to put its value back when this
     /// process ends first; `None` when it is not a drive.
@@ -179,6 +192,10 @@ pub trait LimitControl: Send {
 /// One drive's read-limit commands, answered one at a time.
 pub trait Drive: Send + 'static {
     fn command(&mut self, request: Request) -> Result<Option<u16>, Refusal>;
+
+    fn bind_access(&mut self, _access: SourceAccess) {}
+
+    fn release_source_handles(&mut self) {}
 }
 
 /// The drive the source was opened on: opened on its first command and checked there to be
@@ -186,21 +203,46 @@ pub trait Drive: Send + 'static {
 pub struct Opening {
     number: u32,
     meant: SourceId,
-    held: Option<SctDrive>,
+    held: Option<SourceHandle<SctDrive>>,
+    access: Option<SourceAccess>,
 }
 
 impl Drive for Opening {
     fn command(&mut self, request: Request) -> Result<Option<u16>, Refusal> {
+        let _call = match self.access.as_ref() {
+            Some(access) => access.enter("read limit command").map(SourceToken::Bound),
+            None => crate::handles::source_access("read limit command").map(SourceToken::Unbound),
+        }
+        .map_err(Refusal::NotTheDrive)?;
         if self.held.is_none() {
-            self.held = Some(SctDrive::open(
-                self.number,
-                &self.meant.model,
-                &self.meant.serial,
-            )?);
+            let handle_token = match self.access.as_ref() {
+                Some(access) => access.enter("read limit handle").map(SourceToken::Bound),
+                None => {
+                    crate::handles::source_access("read limit handle").map(SourceToken::Unbound)
+                }
+            }
+            .map_err(Refusal::NotTheDrive)?;
+            self.held = Some(SourceHandle::new(
+                SctDrive::open(self.number, &self.meant.model, &self.meant.serial)?,
+                handle_token,
+            ));
         }
         self.held
             .as_ref()
             .map_or(Ok(None), |drive| drive.send(request))
+    }
+
+    fn release_source_handles(&mut self) {
+        self.held = None;
+    }
+
+    fn bind_access(&mut self, access: SourceAccess) {
+        if let Some(held) = self.held.as_mut() {
+            if let Ok(token) = access.enter("read limit handle") {
+                held.bind(vec![token]);
+            }
+        }
+        self.access = Some(access);
     }
 }
 
@@ -227,6 +269,7 @@ impl DiskLimit<Opening> {
                         number,
                         meant,
                         held: None,
+                        access: None,
                     }))
                 })
                 .ok_or_else(|| {
@@ -253,6 +296,28 @@ impl<D: Drive> DiskLimit<D> {
 }
 
 impl<D: Drive> LimitControl for DiskLimit<D> {
+    fn bind_access(&mut self, access: SourceAccess) {
+        if let Ok(drive) = &self.drive {
+            drive
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .bind_access(access);
+        }
+    }
+    fn release_source_handles(&mut self) -> Result<(), String> {
+        let Ok(drive) = &self.drive else {
+            return Ok(());
+        };
+        if Arc::strong_count(drive) != 1 {
+            return Err("a timed drive read-limit command has not returned".into());
+        }
+        let mut drive = drive
+            .try_lock()
+            .map_err(|_| "a timed drive read-limit command has not returned".to_string())?;
+        drive.release_source_handles();
+        Ok(())
+    }
+
     fn send(&mut self, request: Request) -> Result<Option<u16>, Refusal> {
         let drive = self.drive.clone().map_err(Refusal::NotTheDrive)?;
         // A set that answers late is put back by the holder that counts it (`ReadLimit`).
@@ -395,6 +460,7 @@ fn put_back_on(
 /// and put the drive's value back once at the end.
 pub struct ReadLimit {
     control: Option<Box<dyn LimitControl>>,
+    access: Option<SourceAccess>,
     pub options: QuickGiveUp,
     /// The drive's own value, once read.
     original: Option<u16>,
@@ -418,9 +484,24 @@ pub struct ReadLimit {
 }
 
 impl ReadLimit {
+    pub fn bind_access(&mut self, access: SourceAccess) {
+        if let Some(control) = &mut self.control {
+            control.bind_access(access.clone());
+        }
+        self.access = Some(access);
+    }
+    /// Closes the SCT handle only after every timed command has returned.
+    pub fn release_source_handles(&mut self) -> Result<(), String> {
+        match self.control.as_mut() {
+            Some(control) => control.release_source_handles(),
+            None => Ok(()),
+        }
+    }
+
     pub fn new(control: Box<dyn LimitControl>, options: QuickGiveUp) -> Self {
         Self {
             control: Some(control),
+            access: None,
             options,
             original: None,
             current: None,
@@ -452,6 +533,9 @@ impl ReadLimit {
         }
         if let Some(control) = control_for(source) {
             self.control = Some(control);
+            if let (Some(access), Some(control)) = (&self.access, &mut self.control) {
+                control.bind_access(access.clone());
+            }
         }
         self.halted = false;
         self.resend = true;
@@ -461,6 +545,7 @@ impl ReadLimit {
     pub fn none() -> Self {
         Self {
             control: None,
+            access: None,
             options: QuickGiveUp::off(),
             original: None,
             current: None,
@@ -575,8 +660,16 @@ impl ReadLimit {
         };
         let ours: Vec<u16> = [Some(set), self.confirmed].into_iter().flatten().collect();
         let event = control.put_back(original, set, ours);
-        // Put back, or the put back still running counts and journals itself.
-        self.duty = None;
+        // A cycle refusal cannot settle the change; the next start uses its journal entry.
+        if matches!(&event, Some(LimitEvent::NotRestored { why, .. }) if why.contains("source USB port is being cycled"))
+        {
+            if let Some(duty) = self.duty.take() {
+                duty.leave();
+            }
+            return self.note(LimitEvent::PutBackOnNextStart { tenths: original });
+        } else {
+            self.duty = None;
+        }
         match event {
             Some(event) => self.note(event),
             None => self.note(LimitEvent::PutBackPending { tenths: original }),
@@ -699,6 +792,81 @@ impl LimitControl for FakeLimit {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opening_command_refuses_before_opening_sct_during_a_cycle() {
+        let access = SourceAccess::default();
+        let mut opening = Opening {
+            number: u32::MAX,
+            meant: SourceId {
+                model: "test".into(),
+                serial: "test".into(),
+                size: 1,
+                drive: None,
+                sector: None,
+                scope: None,
+                disk_size: None,
+            },
+            held: None,
+            access: Some(access.clone()),
+        };
+        access.request_cycle().unwrap();
+        let cycle = access.begin_cycle().unwrap();
+        assert!(matches!(
+            opening.command(Request::Read),
+            Err(Refusal::NotTheDrive(_))
+        ));
+        assert!(opening.held.is_none());
+        drop(cycle);
+    }
+
+    #[test]
+    fn a_cycle_refusal_keeps_the_put_back_for_the_next_start() {
+        struct RefusedPutBack(SourceId);
+        impl LimitControl for RefusedPutBack {
+            fn send(&mut self, request: Request) -> Result<Option<u16>, Refusal> {
+                match request {
+                    Request::Read => Ok(Some(70)),
+                    Request::Set(_) => Ok(None),
+                }
+            }
+
+            fn put_back(&mut self, original: u16, _: u16, _: Vec<u16>) -> Option<LimitEvent> {
+                Some(LimitEvent::NotRestored {
+                    tenths: original,
+                    why: "the source USB port is being cycled".into(),
+                })
+            }
+
+            fn settles_as(&self) -> Option<(u32, SourceId)> {
+                Some((99, self.0.clone()))
+            }
+        }
+        let id = SourceId {
+            model: "test".into(),
+            serial: "test".into(),
+            size: 1,
+            drive: None,
+            sector: None,
+            scope: None,
+            disk_size: None,
+        };
+        let mut limit = ReadLimit::new(Box::new(RefusedPutBack(id)), QuickGiveUp::default());
+        assert!(matches!(
+            limit.for_pass(Phase::Copying),
+            Some(LimitEvent::Set { .. })
+        ));
+        assert_eq!(
+            limit.restore(),
+            Some(LimitEvent::PutBackOnNextStart { tenths: 70 })
+        );
+        assert!(limit
+            .events
+            .last()
+            .unwrap()
+            .text()
+            .contains("next recovery start"));
+    }
+
     #[test]
     fn the_start_names_a_journalled_set_only_as_intended() {
         // The entry is journalled before the Set is sent, so the next start cannot know it was sent.
@@ -947,9 +1115,7 @@ mod tests {
         assert!(code.contains("DiskLimit::new(number, Some(drive))"));
         assert_eq!(code.matches("SctDrive::open(").count(), 1);
         assert!(code.contains("if self.held.is_none() {"));
-        assert!(code.contains(
-            "SctDrive::open(\n                self.number,\n                &self.meant.model,\n                &self.meant.serial,"
-        ));
+        assert!(code.contains("SctDrive::open(self.number, &self.meant.model, &self.meant.serial)"));
         let mut unnamed = DiskLimit::new(u32::MAX, None);
         assert!(matches!(
             unnamed.send(Request::Read),
@@ -984,6 +1150,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_late_read_limit_command_refuses_port_cycle() {
+        let value = Arc::new(Mutex::new(70));
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let drive = Stuck {
+            value: value.clone(),
+            gate: gate.clone(),
+        };
+        let mut limit = ReadLimit::new(
+            Box::new(DiskLimit::with_drive(drive, Duration::from_millis(500))),
+            QuickGiveUp::default(),
+        );
+        assert!(matches!(limit.apply(15), Some(LimitEvent::Refused { .. })));
+        assert!(limit.release_source_handles().is_err());
+        let (open, opened) = &*gate;
+        *open.lock().unwrap() = true;
+        opened.notify_all();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while limit.release_source_handles().is_err() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(limit.release_source_handles().is_ok());
+        assert_eq!(limit.restore(), Some(LimitEvent::Restored { tenths: 70 }));
+        assert_eq!(*value.lock().unwrap(), 70);
     }
 
     /// The guard (cause H): a set that outlives its time limit, and the put back queued

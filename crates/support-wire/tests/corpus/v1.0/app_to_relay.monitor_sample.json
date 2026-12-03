@@ -1,0 +1,15 @@
+{
+  "body": {
+    "at_ms": 1794000000000,
+    "cpu_percent": 12.5,
+    "disk_active_percent": 3.0,
+    "disk_bytes_per_s": 1048576,
+    "memory_percent": 61.25,
+    "type": "monitor_sample"
+  },
+  "ch": "monitor",
+  "v": [
+    1,
+    0
+  ]
+}

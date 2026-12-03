@@ -1,0 +1,13 @@
+{
+  "body": {
+    "data": "Get-Date\r",
+    "epoch": 2,
+    "session_id": "11111111111111111111111111111111",
+    "type": "console_input"
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

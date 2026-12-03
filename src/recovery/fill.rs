@@ -527,13 +527,20 @@ pub fn fill_gaps(
     events: &mut dyn FnMut(FillEvent),
 ) -> FillResult {
     let unread = plan.map.len() - plan.map.count(super::image::Status::Rescued);
+    if let Err(why) = waiter.bind_run(source, health, limit) {
+        return FillResult::ended(FillEnd::Failed(why), unread);
+    }
     if let Err(why) = options.check().and_then(|()| health.throttle.check()) {
         return FillResult::ended(FillEnd::Failed(why), unread);
     }
+    let mut discovery_notice = None;
+    waiter.record_source(source.disk_number(), stop, &mut |message| {
+        discovery_notice = Some(message.to_string())
+    });
     let place_path = super::image::fill_place_path(&plan.image);
     let place_name = place_path.file_name().unwrap_or_default().to_os_string();
     // The place is read and removed through the image's folder, never by its path.
-    let held = super::place::held(&plan.image, &*source);
+    let held = super::place::held_matching(&plan.image, &*source, plan.folder_proof.as_ref());
     let events_path = super::events::path_for(&plan.image);
     if unread == 0 {
         // A run with nothing to fill ends as any other: its event line saved, then the place
@@ -643,6 +650,17 @@ pub fn fill_gaps(
     // Unchanged readings are written on the rescue's own health schedule.
     let quiet = super::image::Settings::for_len(0).health_every;
     health.log = Some(HealthLog::start(log_path, opened).quiet(quiet));
+    if let Some(message) = discovery_notice {
+        progress.events.write(
+            &Event::PortCycle {
+                result: "unavailable".into(),
+                code: None,
+                reason: message.clone(),
+            },
+            Figures::of(&rescue.map),
+        );
+        health.log_note("USB port cycle", None, message);
+    }
     health.note(rescue.map.current_pos, rescue.map.failed(), progress);
     if let Some(text) = health.shown(progress) {
         events(FillEvent::Health { text });
@@ -763,18 +781,24 @@ pub fn fill_gaps(
                 Ok(_) => break Ok(before),
                 Err(other) => break Err(other),
             };
+            let _ = super::timed::release_for_drop(source, &mut current, health, limit);
+            let shared = std::cell::RefCell::new(&mut *health);
             let went = super::wait::pause(
                 &mut rescue,
                 meant.as_ref(),
                 why,
                 sector,
                 drop_skip,
+                &mut || {
+                    super::timed::release_for_drop(source, &mut current, &shared.borrow(), limit)
+                },
                 waiter,
                 stop,
                 progress,
-                &mut |kind, text| health.log_note(kind, None, text),
+                &mut |kind, text| shared.borrow_mut().log_note(kind, None, text),
                 "Fill the gaps",
             );
+            let health = shared.into_inner();
             health.note(rescue.map.current_pos, rescue.map.failed(), progress);
             match went {
                 super::wait::Went::Back(back) => {
@@ -1326,7 +1350,7 @@ mod tests {
         ] {
             assert!(!code.contains(by_path), "fill.rs uses {by_path}");
         }
-        assert!(code.contains("place::finish(") && code.contains("place::held("));
+        assert!(code.contains("place::finish(") && code.contains("place::held_matching("));
         assert!(
             !code.contains("place::remove("),
             "fill.rs removes a place outside place::finish"

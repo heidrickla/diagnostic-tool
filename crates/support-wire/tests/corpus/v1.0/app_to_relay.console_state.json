@@ -1,0 +1,15 @@
+{
+  "body": {
+    "console_id": "77777777777777777777777777777777",
+    "epoch": 2,
+    "held_back": 13,
+    "running_action_id": "33333333333333333333333333333333",
+    "status": "open",
+    "type": "console_state"
+  },
+  "ch": "console",
+  "v": [
+    1,
+    0
+  ]
+}

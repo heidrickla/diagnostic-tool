@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,8 +19,9 @@ use diagnostics::recovery::image::{
 use diagnostics::recovery::photos::PhotosFirst;
 use diagnostics::recovery::place;
 use diagnostics::recovery::read_limit::{QuickGiveUp, ReadLimit};
+use diagnostics::recovery::source_access::SourceAccess;
 use diagnostics::recovery::timed::{self, HealthWatch, Throttle};
-use diagnostics::recovery::wait::Waiter;
+use diagnostics::recovery::wait::{self, Waiter};
 use diagnostics::recovery::{BlockSource, SourceChoice};
 use diagnostics::tools::drives::bytes_text;
 use diagnostics::ui_layout::{grid, scale, Rect};
@@ -32,6 +33,9 @@ use crate::condition_strip::{self, Strip};
 use crate::dialog::{Dialog, Item, Section};
 use crate::toolwin::{self, Ask, ItemState, Page};
 use crate::ui::{self, Kind, Tone};
+use support_wire::recovery::{
+    PortCycleProgress, PortCycleRequestState, RecoveryProgress, RecoveryRunState, RecoverySource,
+};
 
 const FOLDER: usize = 10;
 const RETRIES: usize = 11;
@@ -52,6 +56,8 @@ const ERRORS: usize = 23;
 const RESUME_NOW: usize = 24;
 const UNDO_FILL: usize = 25;
 const EDGES: usize = 26;
+const CYCLE_USB: usize = 27;
+const CYCLE_PORT: usize = 28;
 /// Accepting the start confirmation.
 const DO_START: usize = 30;
 /// Accepting the Fill the gaps confirmation.
@@ -61,7 +67,7 @@ const DO_UNDO: usize = 32;
 /// Accepting the edge check's confirmation.
 const DO_EDGES: usize = 33;
 /// The settings table's labels, row by row, two to a row; the values are the buttons.
-const TABLE_LABELS: [&str; 7] = [
+const TABLE_LABELS: [&str; 8] = [
     "Save in",
     "Retry passes",
     "Photos first",
@@ -69,6 +75,7 @@ const TABLE_LABELS: [&str; 7] = [
     "Rest between",
     "Heat pause",
     "Error pause",
+    "Cycle the USB port when the drive stops answering",
 ];
 /// The rests offered between fill passes, in minutes.
 const RESTS: [u64; 5] = [0, 1, 2, 5, 10];
@@ -126,11 +133,14 @@ struct EdgeRun {
 
 struct Running {
     stop: Arc<AtomicBool>,
+    cycle_request: Arc<AtomicBool>,
+    cycle_available: Arc<AtomicBool>,
+    cycle_register: Arc<Mutex<SourceAccess>>,
     /// Resume now, while the drive cools.
     resume_now: Arc<AtomicBool>,
     progress: Arc<Progress>,
     /// The source back, and how the run ended.
-    result: mpsc::Receiver<(Box<dyn BlockSource>, Done)>,
+    result: mpsc::Receiver<(Option<Box<dyn BlockSource>>, Done)>,
     /// Fill the gaps' events; None for a rescue.
     fill: Option<mpsc::Receiver<FillEvent>>,
     worker: Option<JoinHandle<()>>,
@@ -154,6 +164,7 @@ struct Controls {
     heat: HWND,
     cool: HWND,
     errors: HWND,
+    cycle_usb: HWND,
     phase: HWND,
     steps: HWND,
     counts: HWND,
@@ -173,6 +184,7 @@ struct Controls {
     fill: HWND,
     undo: HWND,
     edges: HWND,
+    cycle_port: HWND,
     close: HWND,
 }
 
@@ -189,6 +201,7 @@ pub struct ImageView {
     /// The heat pause and the error pause for the next start.
     throttle: Throttle,
     wear_rate: WearRate,
+    cycle_usb: bool,
     /// The last lines photos first, the read limit and Fill the gaps gave, and the last
     /// time a run carried on after waiting.
     photos_text: String,
@@ -210,6 +223,7 @@ pub struct ImageView {
     /// holds it: what was recovered since is marked (manual step 27).
     before: Option<Map>,
     running: Option<Running>,
+    last_cycle_register: Option<Arc<Mutex<SourceAccess>>>,
     /// The edge check under way, and the plan its confirmation showed.
     edges: Option<EdgeRun>,
     edge_plan: Option<Plan>,
@@ -223,6 +237,8 @@ pub struct ImageView {
     /// What the inspector shows, kept current while it is open (`inspect_view`).
     inspect: std::rc::Rc<std::cell::RefCell<crate::inspect_view::Live>>,
     image: Option<PathBuf>,
+    events_log_present: bool,
+    seen_log_generation: u64,
     notice: Option<(String, Tone)>,
     controls: Option<Controls>,
     area: (i32, i32, u32),
@@ -230,6 +246,12 @@ pub struct ImageView {
     natural: Option<i32>,
     /// The source's description, kept while the run holds the source.
     about: Option<String>,
+    serial: Option<String>,
+    protected: Option<diagnostics::recovery::dest::Protected>,
+    last_run_state: Option<RecoveryRunState>,
+    last_pause_reason: Option<String>,
+    recent_commands: VecDeque<String>,
+    pending_audits: VecDeque<(String, String)>,
 }
 
 impl Drop for ImageView {
@@ -377,6 +399,128 @@ pub fn next_errors(rate: WearRate) -> WearRate {
 }
 
 impl ImageView {
+    fn request_port_cycle(&self) -> Result<(), String> {
+        let run = self
+            .running
+            .as_ref()
+            .ok_or("The run is not waiting for its dropped drive.")?;
+        if Progress::read(&run.progress.waiting).is_none() {
+            return Err("The run is not waiting for its dropped drive.".into());
+        }
+        wait::request_cycle(
+            &run.cycle_request,
+            &run.cycle_available,
+            &run.cycle_register,
+        )
+    }
+
+    fn refresh_events_log(&mut self) {
+        self.events_log_present = self.image.as_ref().is_some_and(|image| {
+            diagnostics::live::reading("the recovery event log");
+            diagnostics::recovery::events::path_for(image).exists()
+        });
+    }
+    fn command_plan(
+        &self,
+        request: &crate::command_channel::Request,
+        fill: bool,
+    ) -> Result<(PathBuf, Plan), String> {
+        let effective = request
+            .effective_folder
+            .as_ref()
+            .ok_or("The destination was not checked.")?;
+        let folder = request
+            .to
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| self.folder.clone())
+            .ok_or("Choose a destination folder first.")?;
+        if folder != std::path::Path::new(effective) {
+            return Err("The destination folder changed.".into());
+        }
+        let Source::Ready(source) = &self.source else {
+            return Err("The source is not ready.".into());
+        };
+        let stem = self.stem_in(&folder, source.as_ref());
+        let mut plan = image::plan(source.as_ref(), &folder, &stem, image::space_of).map_err(
+            |why| match why {
+                image::PlanError::Destination(why) => why,
+                image::PlanError::ImageOrMap(_) => {
+                    "The image or map could not be planned in that folder.".into()
+                }
+            },
+        )?;
+        if plan.unconfirmed.is_some() {
+            return Err("The map needs confirmation in the GUI.".into());
+        }
+        if fill && !plan.resumed {
+            return Err("There is no image and map of this drive in that folder to fill.".into());
+        }
+        diagnostics::recovery::dest::Guard::of(&source.protected())
+            .base_matching(&folder, request.folder_proof.as_ref())
+            .map_err(|e| e.to_string())?;
+        plan.folder_proof = request.folder_proof.clone();
+        Ok((folder, plan))
+    }
+    fn audit_command(&mut self, verb: &str, result: &str) {
+        let entry = format!("from a command: {verb}: {result}");
+        self.recent_commands.push_back(entry);
+        while self.recent_commands.len() > 5 {
+            self.recent_commands.pop_front();
+        }
+        self.pending_audits.push_back((verb.into(), result.into()));
+        self.flush_audits();
+    }
+
+    fn flush_audits(&mut self) {
+        if self.pending_audits.is_empty() {
+            return;
+        }
+        if let Some(run) = &self.running {
+            if !run.progress.events.is_open() {
+                return;
+            }
+            let figures = self
+                .map
+                .as_ref()
+                .map(diagnostics::recovery::events::Figures::of)
+                .unwrap_or_default();
+            for (verb, result) in self.pending_audits.drain(..) {
+                run.progress.events.write(
+                    &diagnostics::recovery::events::Event::Command {
+                        from: "a command".into(),
+                        verb,
+                        result,
+                    },
+                    figures,
+                );
+            }
+        } else if let (Some(image), Some(protected)) = (&self.image, &self.protected) {
+            let figures = self
+                .map
+                .as_ref()
+                .map(diagnostics::recovery::events::Figures::of)
+                .unwrap_or_default();
+            let mut file =
+                match diagnostics::recovery::writer::open_existing_events(image, protected) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        let why = format!("The command audit log could not be opened ({error}).");
+                        eprintln!("{why}");
+                        let _ =
+                            diagnostics::change_record::append("Recovery command audit", &[why]);
+                        self.pending_audits.clear();
+                        return;
+                    }
+                };
+            for (verb, result) in self.pending_audits.drain(..) {
+                let _ = diagnostics::recovery::events::append_command(
+                    &mut file, &verb, &result, figures,
+                );
+            }
+        }
+    }
+
     fn relayout(&mut self, hwnd: HWND) {
         let (w, h, dpi) = self.area;
         if w > 0 {
@@ -392,6 +536,10 @@ impl ImageView {
     }
 
     fn with_source(disk: u32, source: Source) -> Self {
+        let protected = match &source {
+            Source::Ready(source) => Some(source.protected()),
+            _ => None,
+        };
         Self {
             disk,
             source,
@@ -402,6 +550,7 @@ impl ImageView {
             rest_minutes: FillOptions::default().rest_secs / 60,
             throttle: Throttle::default(),
             wear_rate: WearRate::default(),
+            cycle_usb: true,
             photos_text: String::new(),
             limit_text: String::new(),
             fill_text: String::new(),
@@ -411,16 +560,25 @@ impl ImageView {
             notice_waiting: false,
             told_waiting: false,
             told_from: None,
+            recent_commands: VecDeque::new(),
+            pending_audits: VecDeque::new(),
+            serial: None,
+            protected,
+            last_run_state: None,
+            last_pause_reason: None,
             plan: None,
             map_copy: None,
             before: None,
             directed: None,
             running: None,
+            last_cycle_register: None,
             edges: None,
             edge_plan: None,
             confirmed: false,
             map: None,
             image: None,
+            events_log_present: false,
+            seen_log_generation: 0,
             notice: None,
             controls: None,
             area: (0, 0, 96),
@@ -492,6 +650,9 @@ impl ImageView {
         std::mem::forget(sender);
         view.running = Some(Running {
             stop: Arc::new(AtomicBool::new(false)),
+            cycle_request: Arc::new(AtomicBool::new(false)),
+            cycle_available: Arc::new(AtomicBool::new(false)),
+            cycle_register: Arc::new(Mutex::new(SourceAccess::default())),
             resume_now: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(progress),
             result,
@@ -549,6 +710,7 @@ impl ImageView {
         );
         ui::show(c.cool, self.throttle.on);
         ui::set_text(c.errors, &errors_caption(&self.wear_rate));
+        ui::set_text(c.cycle_usb, if self.cycle_usb { "on" } else { "off" });
         let running = self.running.is_some();
         let filling = self.running.as_ref().is_some_and(|run| run.fill.is_some());
         for hwnd in [
@@ -560,6 +722,7 @@ impl ImageView {
             c.heat,
             c.cool,
             c.errors,
+            c.cycle_usb,
         ] {
             ui::enable(hwnd, !running);
         }
@@ -611,6 +774,16 @@ impl ImageView {
             .as_ref()
             .is_some_and(|run| Progress::read(&run.progress.cooling).is_some());
         ui::show(c.resume_now, cooling);
+        let waiting_for_drive = self
+            .running
+            .as_ref()
+            .is_some_and(|run| Progress::read(&run.progress.waiting).is_some());
+        let cycle_ready = waiting_for_drive
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|run| run.cycle_available.load(Ordering::Acquire));
+        ui::show(c.cycle_port, cycle_ready);
         let (notice, notice_tone) = self
             .notice
             .clone()
@@ -636,10 +809,12 @@ impl ImageView {
             c.fill,
             !running && ready && gaps && self.image.is_some() && self.folder.is_some(),
         );
+        ui::show(c.fill, !waiting_for_drive);
         ui::show(c.undo, !running && self.map_copy.is_some());
         let (caption, enabled) = self.edges_button();
         ui::set_text(c.edges, caption);
         ui::enable(c.edges, enabled);
+        ui::show(c.edges, !waiting_for_drive);
         toolwin::redraw(c.map_strip);
         toolwin::redraw(c.counts);
         toolwin::redraw(c.steps);
@@ -667,17 +842,18 @@ impl ImageView {
         // A folder whose earlier image or map cannot be read is said, not taken for a folder
         // with no earlier image.
         self.confirmed = false;
-        match image::plan(source.as_ref(), folder, &stem) {
+        match image::plan(source.as_ref(), folder, &stem, image::space_of) {
             Ok(plan) if plan.resumed => {
                 self.confirmed = plan.unconfirmed.is_none();
                 self.map = Some(plan.map.clone());
                 self.image = Some(plan.image.clone());
+                self.refresh_events_log();
                 if self.before.is_none() {
                     self.before = image::latest_map_copy(&plan.map_path, &plan.map);
                 }
             }
             Ok(_) => {}
-            Err(why) => self.notice = Some((why, Tone::Warn)),
+            Err(why) => self.notice = Some((why.to_string(), Tone::Warn)),
         }
     }
 
@@ -687,7 +863,7 @@ impl ImageView {
             return None;
         };
         let stem = self.stem_in(&folder, source.as_ref());
-        let plan = match image::plan(source.as_ref(), &folder, &stem) {
+        let plan = match image::plan(source.as_ref(), &folder, &stem, image::space_of) {
             Ok(plan) if plan.resumed => plan,
             Ok(_) => {
                 self.notice = Some((
@@ -697,7 +873,7 @@ impl ImageView {
                 return None;
             }
             Err(why) => {
-                self.notice = Some((why, Tone::Warn));
+                self.notice = Some((why.to_string(), Tone::Warn));
                 return None;
             }
         };
@@ -897,12 +1073,14 @@ impl ImageView {
         }
     }
 
-    fn start_fill(&mut self) {
+    fn start_fill(&mut self, person_confirmed: bool) {
         let Some(mut plan) = self.plan.take() else {
             return;
         };
         // Runs only from the dialog's accept, which showed any doubt about the map.
-        plan.confirm();
+        if person_confirmed {
+            plan.confirm();
+        }
         self.confirmed = true;
         let Source::Ready(mut source) = std::mem::replace(&mut self.source, Source::Busy) else {
             return;
@@ -917,7 +1095,18 @@ impl ImageView {
         self.before = Some(plan.map.clone());
         self.map = Some(plan.map.clone());
         self.image = Some(plan.image.clone());
+        self.refresh_events_log();
         let resume_now = Arc::new(AtomicBool::new(false));
+        let cycle_request = Arc::new(AtomicBool::new(false));
+        let cycle_available = Arc::new(AtomicBool::new(false));
+        let cycle_register = Arc::new(Mutex::new(SourceAccess::default()));
+        self.last_cycle_register = Some(cycle_register.clone());
+        let cycle_reg = cycle_register.clone();
+        let (cycle_req, cycle_avail, cycle_usb) = (
+            cycle_request.clone(),
+            cycle_available.clone(),
+            self.cycle_usb,
+        );
         let (s, p, r, throttle) = (
             stop.clone(),
             progress.clone(),
@@ -927,7 +1116,11 @@ impl ImageView {
         let worker = thread::spawn(move || {
             let mut health = HealthWatch::for_disk(disk, s.clone()).with_throttle(throttle, r);
             let mut limit = ReadLimit::for_source(source.as_ref(), QuickGiveUp::default());
-            let mut waiter = Waiter::disks();
+            let mut waiter = Waiter::disks()
+                .cycle_enabled(cycle_usb)
+                .with_cycle_request(cycle_req)
+                .with_cycle_available(cycle_avail)
+                .with_cycle_register(cycle_reg);
             let done = fill::fill_gaps(
                 plan,
                 source.as_mut(),
@@ -943,11 +1136,19 @@ impl ImageView {
             );
             drop(limit);
             // The drive it ended with, when it came back under another number.
-            let source = waiter.take_source().unwrap_or(source);
+            let usable_original = !waiter.saw_drop()
+                && !matches!(&done.end, FillEnd::Gone(_))
+                && source.source_handles_open();
+            let source = waiter
+                .take_source()
+                .or_else(|| usable_original.then_some(source));
             let _ = sender.send((source, Done::Fill(done)));
         });
         self.running = Some(Running {
             stop,
+            cycle_request,
+            cycle_available,
+            cycle_register,
             resume_now,
             progress,
             result,
@@ -958,6 +1159,8 @@ impl ImageView {
             samples: VecDeque::new(),
             estimate: image::Estimate::default(),
         });
+        self.last_run_state = None;
+        self.last_pause_reason = None;
         self.fill_text = String::new();
         self.resumed_text = String::new();
         self.notice = None;
@@ -975,10 +1178,10 @@ impl ImageView {
             return None;
         };
         let stem = self.stem_in(&folder, source.as_ref());
-        let plan = match image::plan(source.as_ref(), &folder, &stem) {
+        let plan = match image::plan(source.as_ref(), &folder, &stem, image::space_of) {
             Ok(plan) => plan,
             Err(why) => {
-                self.notice = Some((why, Tone::Warn));
+                self.notice = Some((why.to_string(), Tone::Warn));
                 return None;
             }
         };
@@ -1034,12 +1237,14 @@ impl ImageView {
         })
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, person_confirmed: bool) {
         let Some(mut plan) = self.plan.take() else {
             return;
         };
         // Start runs only from the dialog's accept, which showed any doubt about the map.
-        plan.confirm();
+        if person_confirmed {
+            plan.confirm();
+        }
         self.confirmed = true;
         let Source::Ready(mut source) = std::mem::replace(&mut self.source, Source::Busy) else {
             return;
@@ -1061,7 +1266,18 @@ impl ImageView {
         self.before = Some(plan.map.clone());
         self.map = Some(plan.map.clone());
         self.image = Some(plan.image.clone());
+        self.refresh_events_log();
         let resume_now = Arc::new(AtomicBool::new(false));
+        let cycle_request = Arc::new(AtomicBool::new(false));
+        let cycle_available = Arc::new(AtomicBool::new(false));
+        let cycle_register = Arc::new(Mutex::new(SourceAccess::default()));
+        self.last_cycle_register = Some(cycle_register.clone());
+        let cycle_reg = cycle_register.clone();
+        let (cycle_req, cycle_avail, cycle_usb) = (
+            cycle_request.clone(),
+            cycle_available.clone(),
+            self.cycle_usb,
+        );
         let (s, p, r, throttle, wear_rate) = (
             stop.clone(),
             progress.clone(),
@@ -1074,7 +1290,11 @@ impl ImageView {
             let mut health = HealthWatch::for_disk(disk, s.clone()).with_throttle(throttle, r);
             health.wear_rate = wear_rate;
             let mut limit = ReadLimit::for_source(source.as_ref(), QuickGiveUp::default());
-            let mut waiter = Waiter::disks();
+            let mut waiter = Waiter::disks()
+                .cycle_enabled(cycle_usb)
+                .with_cycle_request(cycle_req)
+                .with_cycle_available(cycle_avail)
+                .with_cycle_register(cycle_reg);
             let ended = timed::rescue(
                 plan,
                 source.as_mut(),
@@ -1087,11 +1307,19 @@ impl ImageView {
             );
             drop(limit);
             // The drive it ended with, when it came back under another number.
-            let source = waiter.take_source().unwrap_or(source);
+            let usable_original = !waiter.saw_drop()
+                && !matches!(&ended.outcome, Outcome::Gone(_))
+                && source.source_handles_open();
+            let source = waiter
+                .take_source()
+                .or_else(|| usable_original.then_some(source));
             let _ = sender.send((source, Done::Rescue(ended, health.finish_log())));
         });
         self.running = Some(Running {
             stop,
+            cycle_request,
+            cycle_available,
+            cycle_register,
             resume_now,
             progress,
             result,
@@ -1102,6 +1330,8 @@ impl ImageView {
             samples: VecDeque::new(),
             estimate: image::Estimate::default(),
         });
+        self.last_run_state = None;
+        self.last_pause_reason = None;
         self.photos_text = String::new();
         self.resumed_text = String::new();
         self.notice = None;
@@ -1134,7 +1364,7 @@ impl ImageView {
             return None;
         };
         let stem = self.stem_in(&folder, source.as_ref());
-        let mut plan = match image::plan(source.as_ref(), &folder, &stem) {
+        let mut plan = match image::plan(source.as_ref(), &folder, &stem, image::space_of) {
             Ok(plan) if plan.resumed => plan,
             Ok(_) => {
                 self.notice = Some((
@@ -1144,7 +1374,7 @@ impl ImageView {
                 return None;
             }
             Err(why) => {
-                self.notice = Some((why, Tone::Warn));
+                self.notice = Some((why.to_string(), Tone::Warn));
                 return None;
             }
         };
@@ -1483,7 +1713,7 @@ fn value_button(hwnd: HWND, id: usize, caption: &str) -> HWND {
 /// The settings as a small fixed table: each label beside the button showing its value, a
 /// click on the value changing it. Returns the table's card.
 fn settings_table(f: &mut toolwin::Flow, c: &Controls) -> Rect {
-    let rows = diagnostics::ui_layout::table_rows(f.x, f.y, f.w, f.dpi, 4);
+    let rows = diagnostics::ui_layout::table_rows(f.x, f.y, f.w, f.dpi, 5);
     let inset = |r: Rect| Rect {
         x: r.x + f.s(6),
         y: r.y + f.s(2),
@@ -1535,11 +1765,19 @@ fn settings_table(f: &mut toolwin::Flow, c: &Controls) -> Rect {
             ..heat
         },
     );
+    label(
+        Rect {
+            w: rows[4][2].right() - rows[4][0].x,
+            ..rows[4][0]
+        },
+        c.labels[7],
+    );
+    ui::place(c.cycle_usb, inset(rows[4][3]));
     let card = Rect {
         x: f.x,
         y: f.y,
         w: f.w,
-        h: rows[3][0].bottom() - f.y,
+        h: rows[4][0].bottom() - f.y,
     };
     f.y = card.bottom();
     card
@@ -1946,6 +2184,245 @@ pub(crate) fn draw_dots(
 }
 
 impl Page for ImageView {
+    fn command_folder(&self, request: &crate::command_channel::Request) -> Result<String, String> {
+        request
+            .to
+            .clone()
+            .or_else(|| {
+                self.folder
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .ok_or_else(|| "Choose a destination folder first.".into())
+    }
+    fn channel_source(&self) -> Option<RecoverySource> {
+        Some(RecoverySource {
+            disk_number: Some(self.disk),
+            serial: self.serial.as_deref().map(Into::into),
+            ..Default::default()
+        })
+    }
+
+    fn channel_progress(&self) -> RecoveryProgress {
+        let map = self.map.as_ref();
+        let waiting = self
+            .running
+            .as_ref()
+            .and_then(|r| Progress::read(&r.progress.waiting));
+        let cycle_access = self
+            .running
+            .as_ref()
+            .map(|run| &run.cycle_register)
+            .or(self.last_cycle_register.as_ref())
+            .map(|register| {
+                register
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            });
+        let sent = cycle_access.as_ref().is_some_and(SourceAccess::sent);
+        let pending = cycle_access.as_ref().is_some_and(SourceAccess::pending);
+        let available = waiting.is_some()
+            && self
+                .running
+                .as_ref()
+                .is_some_and(|run| run.cycle_available.load(Ordering::Acquire))
+            && !sent;
+        let unavailable_reason = if available {
+            None
+        } else if waiting.is_none() {
+            Some("The run is not waiting for its dropped drive.".to_string())
+        } else if sent {
+            Some("a USB port cycle was already sent for this drop".to_string())
+        } else {
+            cycle_access
+                .as_ref()
+                .and_then(SourceAccess::cycle_reason)
+                .or_else(|| Some("the drop's cycle deadline passed".to_string()))
+        };
+        let cycle_result = cycle_access.as_ref().and_then(SourceAccess::cycle_result);
+        let abandoned_calls = cycle_access
+            .as_ref()
+            .map(SourceAccess::reported_abandoned)
+            .unwrap_or_default();
+        let request_state = if sent {
+            PortCycleRequestState::Sent
+        } else if pending {
+            PortCycleRequestState::Pending
+        } else {
+            PortCycleRequestState::None
+        };
+        let cooling = self
+            .running
+            .as_ref()
+            .and_then(|r| Progress::read(&r.progress.cooling));
+        let state = if self.edges.is_some() {
+            RecoveryRunState::CheckingEdges
+        } else if let Some(run) = &self.running {
+            if run.stop.load(Ordering::Relaxed) {
+                RecoveryRunState::Stopping
+            } else if waiting.is_some() || cooling.is_some() {
+                RecoveryRunState::Paused
+            } else {
+                RecoveryRunState::Running
+            }
+        } else if matches!(self.source, Source::Opening(_)) {
+            RecoveryRunState::Opening
+        } else if matches!(self.source, Source::Failed(_)) {
+            RecoveryRunState::Failed
+        } else if let Some(state) = self.last_run_state {
+            state
+        } else if map.is_some() {
+            RecoveryRunState::Stopped
+        } else {
+            RecoveryRunState::Ready
+        };
+        let mut reasons = Vec::new();
+        if let Some(text) = &waiting {
+            reasons.push(text.as_str().into());
+        }
+        if let Some(text) = &cooling {
+            reasons.push(text.as_str().into());
+        }
+        if self.running.is_none() {
+            if let Some(reason) = &self.last_pause_reason {
+                reasons.push(reason.as_str().into());
+            }
+        }
+        let count = |status| Some(map.map_or(0, |m| m.count(status)));
+        RecoveryProgress {
+            run_state: state,
+            phase: map.map(|m| m.phase.name(m.pass).as_str().into()),
+            position: Some(map.map_or(0, |m| m.current_pos)),
+            rescued_bytes: count(Status::Rescued),
+            bad_bytes: count(Status::Bad),
+            non_trimmed_bytes: count(Status::NonTrimmed),
+            non_scraped_bytes: count(Status::NonScraped),
+            untried_bytes: count(Status::Untried),
+            pause_reasons: reasons,
+            waiting_for_drive: waiting.is_some(),
+            port_cycle: Some(PortCycleProgress {
+                available,
+                unavailable_reason: unavailable_reason.as_deref().map(Into::into),
+                request_state,
+                result: cycle_result.as_deref().map(Into::into),
+                abandoned_calls: abandoned_calls.into_iter().map(Into::into).collect(),
+            }),
+            destination_folder: self
+                .folder
+                .as_ref()
+                .map(|p| p.to_string_lossy().as_ref().into()),
+            events_log: self
+                .image
+                .as_ref()
+                .filter(|_| self.events_log_present)
+                .map(|p| {
+                    diagnostics::recovery::events::path_for(p)
+                        .to_string_lossy()
+                        .as_ref()
+                        .into()
+                }),
+            recent_commands: self
+                .recent_commands
+                .iter()
+                .map(|s| s.as_str().into())
+                .collect(),
+        }
+    }
+
+    fn channel_command(
+        &mut self,
+        hwnd: HWND,
+        request: &crate::command_channel::Request,
+    ) -> Result<&'static str, String> {
+        let result = match request.verb.as_str() {
+            "start" => {
+                if self.running.is_some() {
+                    return Err("The rescue is already going.".into());
+                }
+                let (folder, plan) = self.command_plan(request, false)?;
+                self.folder = Some(folder);
+                self.plan = Some(plan);
+                self.start(false);
+                if self.running.is_none() {
+                    return Err("The source is not ready.".into());
+                }
+                "accepted"
+            }
+            "stop" | "fill-gaps stop" => {
+                if let Some(run) = &self.running {
+                    if request.verb == "fill-gaps stop" && run.fill.is_none() {
+                        return Err("Fill the gaps is not running.".into());
+                    }
+                    self.command(hwnd, ACTION, 0);
+                    "stopping"
+                } else if let Some(edges) = &self.edges {
+                    if request.verb == "fill-gaps stop" {
+                        return Err("Fill the gaps is not running.".into());
+                    }
+                    edges.stop.store(true, Ordering::Relaxed);
+                    "stopping"
+                } else {
+                    return Err("There is no run to stop.".into());
+                }
+            }
+            "resume" => {
+                let run = self
+                    .running
+                    .as_ref()
+                    .ok_or("There is no paused run to resume.")?;
+                if Progress::read(&run.progress.cooling).is_none() {
+                    return Err("Resume now is available while the drive cools.".into());
+                }
+                self.command(hwnd, RESUME_NOW, 0);
+                "accepted"
+            }
+            "cycle-port" => {
+                self.request_port_cycle()?;
+                "accepted"
+            }
+            "fill-gaps start" => {
+                if self.running.is_some() {
+                    return Err("A run is already going.".into());
+                }
+                let (folder, plan) = self.command_plan(request, true)?;
+                self.folder = Some(folder);
+                self.plan = Some(plan);
+                self.directed = None;
+                self.start_fill(false);
+                if self.running.is_none() {
+                    return Err("The source is not ready.".into());
+                }
+                "accepted"
+            }
+            "inspector open" => {
+                let map = self.map.as_ref().ok_or("There is no map to inspect yet.")?;
+                self.share_live(true);
+                crate::inspect_view::open(hwnd, self.inspect.clone(), 0..map.len());
+                "done"
+            }
+            "inspector close" => {
+                let inspector =
+                    toolwin::window_of("rescue-inspect").ok_or("The inspector is not open.")?;
+                unsafe {
+                    PostMessageW(inspector, WM_CLOSE, 0, 0);
+                }
+                "accepted"
+            }
+            "close" => {
+                if self.running.is_some() || self.edges.is_some() {
+                    return Err("Stop the run before closing this window.".into());
+                }
+                unsafe {
+                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                "accepted"
+            }
+            _ => return Err("This window does not take that command.".into()),
+        };
+        self.audit_command(&request.verb, result);
+        Ok(result)
+    }
     fn title(&self) -> String {
         "Rescue image".into()
     }
@@ -1977,6 +2454,7 @@ impl Page for ImageView {
             heat: value_button(hwnd, HEAT, &heat_caption(&self.throttle)),
             cool: value_button(hwnd, COOL, "carry on at 30 C"),
             errors: value_button(hwnd, ERRORS, &errors_caption(&self.wear_rate)),
+            cycle_usb: value_button(hwnd, CYCLE_USB, "on"),
             phase: text(Kind::Body, ""),
             steps: toolwin::canvas(hwnd, STEPS),
             counts: toolwin::canvas(hwnd, COUNTS),
@@ -1996,6 +2474,7 @@ impl Page for ImageView {
             fill: ui::button(hwnd, FILL, Kind::Secondary, "Fill the gaps…"),
             undo: ui::button(hwnd, UNDO_FILL, Kind::Secondary, "Undo Fill the gaps…"),
             edges: ui::button(hwnd, EDGES, Kind::Secondary, "Check edges…"),
+            cycle_port: ui::button(hwnd, CYCLE_PORT, Kind::Secondary, "Cycle the port"),
             close: ui::button(hwnd, CLOSE, Kind::Ghost, "Close"),
         });
         self.render();
@@ -2146,6 +2625,7 @@ impl Page for ImageView {
                 c.fill,
                 c.undo,
                 c.edges,
+                c.cycle_port,
             ],
             &[c.close],
         );
@@ -2175,6 +2655,12 @@ impl Page for ImageView {
             HEAT => self.throttle = next_heat(self.throttle),
             COOL => self.throttle = next_cool(self.throttle),
             ERRORS => self.wear_rate = next_errors(self.wear_rate),
+            CYCLE_USB if self.running.is_none() => self.cycle_usb = !self.cycle_usb,
+            CYCLE_PORT => {
+                if let Err(why) = self.request_port_cycle() {
+                    self.notice = Some((why, Tone::Warn));
+                }
+            }
             RESUME_NOW => {
                 if let Some(run) = &self.running {
                     run.resume_now.store(true, Ordering::Relaxed);
@@ -2193,7 +2679,7 @@ impl Page for ImageView {
                     ask = self.ask_fill();
                 }
             }
-            DO_FILL => self.start_fill(),
+            DO_FILL => self.start_fill(true),
             crate::inspect_view::DIRECTED => {
                 let asked = self.inspect.borrow_mut().directed.take();
                 if let Some(asked) = asked {
@@ -2217,7 +2703,7 @@ impl Page for ImageView {
                 }
                 None => ask = self.ask_start(hwnd),
             },
-            DO_START => self.start(),
+            DO_START => self.start(true),
             OPEN_FOLDER => {
                 if let Some(image) = &self.image {
                     toolwin::reveal(hwnd, image);
@@ -2234,10 +2720,22 @@ impl Page for ImageView {
     }
 
     fn tick(&mut self, hwnd: HWND) {
+        if let Some(run) = &self.running {
+            let generation = run.progress.events.open_generation();
+            if generation != self.seen_log_generation {
+                self.seen_log_generation = generation;
+                self.refresh_events_log();
+                self.flush_audits();
+            }
+        }
         if let Source::Opening(receiver) = &self.source {
             match receiver.try_recv() {
                 Ok(Ok(source)) => {
                     self.about = Some(source.describe());
+                    self.serial = source
+                        .identity()
+                        .map(|id| id.drive.map_or(id.serial, |drive| drive.serial));
+                    self.protected = Some(source.protected());
                     self.source = Source::Ready(source);
                     self.look_in_folder();
                 }
@@ -2295,11 +2793,13 @@ impl Page for ImageView {
                     self.limit_text = limit.text();
                 }
             }
-            // Waiting for the drive needs a person outside the window too.
+            // Notify outside the window only when the run needs a replug.
             let waiting = Progress::read(&run.progress.waiting);
-            if let Some(text) =
-                crate::notify::waiting_news(&mut self.told_waiting, waiting.as_deref())
-            {
+            if let Some(text) = crate::notify::waiting_news(
+                &mut self.told_waiting,
+                waiting.as_deref(),
+                run.progress.needs_replug.load(Ordering::Acquire),
+            ) {
                 crate::notify::tell(hwnd, "The rescue needs you", &text, true);
                 self.told_from = Some(hwnd as isize);
             }
@@ -2354,12 +2854,40 @@ impl Page for ImageView {
                 }
             }
             // The drive may have come back under another number.
-            if let Some(number) = source.disk_number() {
-                self.disk = number;
+            if let Some(source) = &source {
+                if let Some(number) = source.disk_number() {
+                    self.disk = number;
+                }
+                self.about = Some(source.describe());
+                self.protected = Some(source.protected());
             }
-            self.about = Some(source.describe());
             self.notice_waiting = false;
-            self.source = Source::Ready(source);
+            let (state, reason) = match &done {
+                Done::Rescue(ended, _) => match &ended.outcome {
+                    Outcome::Finished => (RecoveryRunState::Finished, None),
+                    Outcome::Stopped => (RecoveryRunState::Stopped, None),
+                    Outcome::Paused(why) | Outcome::Gone(why) | Outcome::Unconfirmed(why) => {
+                        (RecoveryRunState::Stopped, Some(why.clone()))
+                    }
+                    Outcome::Failed(_) => (RecoveryRunState::Failed, None),
+                },
+                Done::Fill(result) => match &result.end {
+                    FillEnd::Finished | FillEnd::NothingToDo => (RecoveryRunState::Finished, None),
+                    FillEnd::Stopped => (RecoveryRunState::Stopped, None),
+                    FillEnd::Worsening(why) | FillEnd::Gone(why) => {
+                        (RecoveryRunState::Stopped, Some(why.clone()))
+                    }
+                    FillEnd::Failed(_) => (RecoveryRunState::Failed, None),
+                },
+            };
+            self.last_run_state = Some(state);
+            self.last_pause_reason = reason;
+            self.source = match source {
+                Some(source) => Source::Ready(source),
+                None => Source::Failed(
+                    "The dropped drive has not returned. Reopen this window after it is connected to resume from the saved map.".into(),
+                ),
+            };
             let done_kind = match &done {
                 Done::Rescue(..) => DoneKind::Rescue,
                 Done::Fill(_) => DoneKind::Fill,
@@ -2389,6 +2917,8 @@ impl Page for ImageView {
                 text = format!("{text}\n{health}");
             }
             self.notice = Some((text, tone));
+            self.refresh_events_log();
+            self.flush_audits();
             if let Some(image) = &self.image {
                 if map_saved {
                     crate::recovery_view::image_made(image.clone());
@@ -2440,6 +2970,398 @@ impl Page for ImageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    fn channel_status(page: &ImageView) -> Value {
+        json!(page.channel_progress())
+    }
+
+    #[test]
+    fn a_pipe_request_reaches_the_page_and_refuses_missing_destination() {
+        let request =
+            crate::command_channel::parse(br#"{"v":1,"id":"page","verb":"start"}"#).unwrap();
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        let answer = page
+            .channel_command(std::ptr::null_mut(), &request)
+            .unwrap_err();
+        assert_eq!(answer, "The destination was not checked.");
+        assert!(page.running.is_none());
+    }
+
+    #[test]
+    fn a_refused_command_start_keeps_the_previous_folder_and_confirmation() {
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        page.folder = Some(PathBuf::from(r"C:\previous"));
+        page.image = Some(PathBuf::from(r"C:\previous\image.img"));
+        page.map = Some(Map::new(512));
+        page.confirmed = true;
+        let mut request =
+            crate::command_channel::parse(br#"{"v":1,"id":1,"verb":"start","to":"C:\\other"}"#)
+                .unwrap();
+        request.effective_folder = Some(r"C:\other".into());
+        assert!(page
+            .channel_command(std::ptr::null_mut(), &request)
+            .is_err());
+        assert_eq!(page.folder, Some(PathBuf::from(r"C:\previous")));
+        assert_eq!(page.image, Some(PathBuf::from(r"C:\previous\image.img")));
+        assert!(page.confirmed);
+    }
+
+    #[test]
+    fn command_starts_use_the_effective_window_folder() {
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        page.folder = Some(PathBuf::from(r"C:\saved"));
+        let start = crate::command_channel::parse(br#"{"v":1,"id":1,"verb":"start"}"#).unwrap();
+        let fill =
+            crate::command_channel::parse(br#"{"v":1,"id":2,"verb":"fill-gaps start"}"#).unwrap();
+        assert_eq!(page.command_folder(&start).as_deref(), Ok(r"C:\saved"));
+        assert_eq!(page.command_folder(&fill).as_deref(), Ok(r"C:\saved"));
+        let with_to =
+            crate::command_channel::parse(br#"{"v":1,"id":3,"verb":"start","to":"C:\\new"}"#)
+                .unwrap();
+        assert_eq!(page.command_folder(&with_to).as_deref(), Ok(r"C:\new"));
+    }
+
+    fn waiting_cycle_page() -> ImageView {
+        let mut page = ImageView::with_source(3, Source::Busy);
+        let (_sender, result) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        Progress::say(
+            &progress.waiting,
+            Some("The drive stopped answering.".into()),
+        );
+        let cycle_register = Arc::new(Mutex::new(SourceAccess::default()));
+        cycle_register.lock().unwrap().start_drop();
+        page.last_cycle_register = Some(cycle_register.clone());
+        page.running = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            cycle_request: Arc::new(AtomicBool::new(false)),
+            cycle_available: Arc::new(AtomicBool::new(true)),
+            cycle_register,
+            resume_now: Arc::new(AtomicBool::new(false)),
+            progress,
+            result,
+            fill: None,
+            worker: None,
+            started: Instant::now(),
+            start_rescued: 0,
+            samples: VecDeque::new(),
+            estimate: image::Estimate::default(),
+        });
+        page
+    }
+
+    #[test]
+    fn cycle_port_command_accepts_a_waiting_run_and_reports_pending() {
+        let mut page = waiting_cycle_page();
+        let request =
+            crate::command_channel::parse(br#"{"v":1,"id":1,"verb":"cycle-port"}"#).unwrap();
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &request),
+            Ok("accepted")
+        );
+        let cycle = &channel_status(&page)["port_cycle"];
+        assert_eq!(cycle["available"], true);
+        assert_eq!(cycle["request_state"], "pending");
+        assert!(cycle["unavailable_reason"].is_null());
+    }
+
+    #[test]
+    fn cycle_port_command_keeps_window_refusals_and_sent_result() {
+        let request =
+            crate::command_channel::parse(br#"{"v":1,"id":2,"verb":"cycle-port"}"#).unwrap();
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &request),
+            Err("The run is not waiting for its dropped drive.".into())
+        );
+
+        let mut page = waiting_cycle_page();
+        let run = page.running.as_ref().unwrap();
+        Progress::say(&run.progress.waiting, None);
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &request),
+            Err("The run is not waiting for its dropped drive.".into())
+        );
+
+        let mut page = waiting_cycle_page();
+        let run = page.running.as_ref().unwrap();
+        run.cycle_available.store(false, Ordering::Release);
+        let access = run.cycle_register.lock().unwrap().clone();
+        access.set_cycle_reason(Some("the source USB port could not be proved".into()));
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &request),
+            Err("the source USB port could not be proved".into())
+        );
+        assert_eq!(
+            channel_status(&page)["port_cycle"]["unavailable_reason"],
+            "the source USB port could not be proved"
+        );
+
+        let run = page.running.as_ref().unwrap();
+        let access = run.cycle_register.lock().unwrap().clone();
+        access.request_cycle().unwrap();
+        let claim = access.begin_cycle().unwrap();
+        claim.mark_sent();
+        access.set_cycle_result("port cycled (status 0)".into());
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &request),
+            Err("a USB port cycle was already sent for this drop".into())
+        );
+        let cycle = &channel_status(&page)["port_cycle"];
+        assert_eq!(cycle["request_state"], "sent");
+        assert_eq!(cycle["result"], "port cycled (status 0)");
+    }
+
+    #[test]
+    fn cycle_port_status_names_abandoned_source_calls() {
+        let page = waiting_cycle_page();
+        let access = page
+            .running
+            .as_ref()
+            .unwrap()
+            .cycle_register
+            .lock()
+            .unwrap()
+            .clone();
+        let call = access.enter("source read").unwrap();
+        call.abandon();
+        assert_eq!(
+            channel_status(&page)["port_cycle"]["abandoned_calls"],
+            json!(["source read"])
+        );
+        access.request_cycle().unwrap();
+        let cycle = access.begin_cycle().unwrap();
+        cycle.mark_sent();
+        drop(call);
+        assert_eq!(
+            channel_status(&page)["port_cycle"]["abandoned_calls"],
+            json!(["source read"])
+        );
+    }
+
+    #[test]
+    fn a_changed_command_destination_is_refused_before_acceptance() {
+        let first =
+            std::env::temp_dir().join(format!("diag-command-plan-first-{}", std::process::id()));
+        let second =
+            std::env::temp_dir().join(format!("diag-command-plan-second-{}", std::process::id()));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let proof = diagnostics::recovery::dest::folder_proof_of_path(&first).unwrap();
+        let mut request = crate::command_channel::parse(
+            format!(
+                r#"{{"v":1,"id":1,"verb":"start","to":{}}}"#,
+                serde_json::to_string(&second.to_string_lossy()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        request.effective_folder = Some(second.to_string_lossy().into_owned());
+        request.folder_proof = Some(proof);
+        let page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        assert!(page
+            .command_plan(&request, false)
+            .unwrap_err()
+            .contains("destination changed"));
+        assert_eq!(std::fs::read_dir(&second).unwrap().count(), 0);
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::remove_dir(&second).unwrap();
+    }
+
+    struct Huge;
+    impl BlockSource for Huge {
+        fn len(&self) -> u64 {
+            u64::MAX / 4
+        }
+        fn sector_size(&self) -> u32 {
+            512
+        }
+        fn read_at(
+            &mut self,
+            _offset: u64,
+            _buf: &mut [u8],
+        ) -> Result<(), diagnostics::recovery::ReadError> {
+            unreachable!()
+        }
+        fn describe(&self) -> String {
+            "Huge".into()
+        }
+    }
+
+    #[test]
+    fn a_command_start_keeps_the_space_refusal_words() {
+        let folder =
+            std::env::temp_dir().join(format!("diag-command-space-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut request = crate::command_channel::parse(
+            format!(
+                r#"{{"v":1,"id":1,"verb":"start","to":{}}}"#,
+                serde_json::to_string(&folder.to_string_lossy()).unwrap()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        request.effective_folder = Some(folder.to_string_lossy().into_owned());
+        request.folder_proof =
+            Some(diagnostics::recovery::dest::folder_proof_of_path(&folder).unwrap());
+        let page = ImageView::with_source(3, Source::Ready(Box::new(Huge)));
+        let words = page.command_plan(&request, false).unwrap_err();
+        assert!(
+            words.contains("destination has") && words.contains("free"),
+            "{words}"
+        );
+        std::fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn status_distinguishes_opening_stopped_and_edge_check() {
+        let (_sender, opening) = mpsc::channel();
+        let mut page = ImageView::with_source(3, Source::Opening(opening));
+        assert_eq!(channel_status(&page)["run_state"], "opening");
+        page.source = Source::Ready(Box::new(Blank));
+        page.last_run_state = Some(RecoveryRunState::Stopped);
+        page.last_pause_reason = Some("The drive stopped answering.".into());
+        assert_eq!(channel_status(&page)["run_state"], "stopped");
+        assert_eq!(
+            channel_status(&page)["pause_reasons"][0],
+            "The drive stopped answering."
+        );
+        let (_sender, result) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        page.edges = Some(EdgeRun {
+            stop: stop.clone(),
+            status: Arc::new(EdgeStatus::default()),
+            result,
+            worker: None,
+        });
+        page.source = Source::Busy;
+        assert_eq!(channel_status(&page)["run_state"], "checking_edges");
+        let request = crate::command_channel::parse(br#"{"v":1,"id":1,"verb":"stop"}"#).unwrap();
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &request),
+            Ok("stopping")
+        );
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn status_serializes_a_non_utf8_folder() {
+        use std::os::windows::ffi::OsStringExt;
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        page.folder = Some(PathBuf::from(std::ffi::OsString::from_wide(&[0xD800])));
+        assert!(channel_status(&page)["destination_folder"]
+            .as_str()
+            .is_some());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn an_empty_audit_queue_does_not_wait_for_the_event_log() {
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        let (_sender, result) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let events = progress.events.clone();
+        page.running = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            cycle_request: Arc::new(AtomicBool::new(false)),
+            cycle_available: Arc::new(AtomicBool::new(false)),
+            cycle_register: Arc::new(Mutex::new(SourceAccess::default())),
+            resume_now: Arc::new(AtomicBool::new(false)),
+            progress,
+            result,
+            fill: None,
+            worker: None,
+            started: Instant::now(),
+            start_rescued: 0,
+            samples: VecDeque::new(),
+            estimate: image::Estimate::default(),
+        });
+        let (ready, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            events.with_lock_for_test(|| {
+                ready.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+            })
+        });
+        receive.recv().unwrap();
+        let start = Instant::now();
+        page.flush_audits();
+        assert!(start.elapsed() < Duration::from_millis(200));
+        worker.join().unwrap();
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_queued_audit_does_not_lock_an_unchanged_event_log_on_tick() {
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        let (_sender, result) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let events = progress.events.clone();
+        page.running = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            cycle_request: Arc::new(AtomicBool::new(false)),
+            cycle_available: Arc::new(AtomicBool::new(false)),
+            cycle_register: Arc::new(Mutex::new(SourceAccess::default())),
+            resume_now: Arc::new(AtomicBool::new(false)),
+            progress,
+            result,
+            fill: None,
+            worker: None,
+            started: Instant::now(),
+            start_rescued: 0,
+            samples: VecDeque::new(),
+            estimate: image::Estimate::default(),
+        });
+        page.pending_audits
+            .push_back(("start".into(), "accepted".into()));
+        let (ready, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            events.with_lock_for_test(|| {
+                ready.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(600));
+            })
+        });
+        receive.recv().unwrap();
+        let start = Instant::now();
+        page.tick(std::ptr::null_mut());
+        assert!(start.elapsed() < Duration::from_millis(200));
+        assert_eq!(page.pending_audits.len(), 1);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn stop_reports_stopping_and_close_waits_for_the_map() {
+        let mut page = ImageView::with_source(3, Source::Ready(Box::new(Blank)));
+        let (_sender, result) = mpsc::channel();
+        page.running = Some(Running {
+            stop: Arc::new(AtomicBool::new(false)),
+            cycle_request: Arc::new(AtomicBool::new(false)),
+            cycle_available: Arc::new(AtomicBool::new(false)),
+            cycle_register: Arc::new(Mutex::new(SourceAccess::default())),
+            resume_now: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(Progress::default()),
+            result,
+            fill: None,
+            worker: None,
+            started: Instant::now(),
+            start_rescued: 0,
+            samples: VecDeque::new(),
+            estimate: image::Estimate::default(),
+        });
+        let stop = crate::command_channel::parse(br#"{"v":1,"id":1,"verb":"stop"}"#).unwrap();
+        assert_eq!(
+            page.channel_command(std::ptr::null_mut(), &stop),
+            Ok("stopping")
+        );
+        assert_eq!(channel_status(&page)["run_state"], "stopping");
+        let close = crate::command_channel::parse(br#"{"v":1,"id":2,"verb":"close"}"#).unwrap();
+        assert!(page
+            .channel_command(std::ptr::null_mut(), &close)
+            .unwrap_err()
+            .contains("Stop the run"));
+        page.running = None;
+    }
 
     /// A drive that reads zeros, for the window's state without a disk.
     struct Blank;
@@ -2482,6 +3404,9 @@ mod tests {
         let (_sender, result) = mpsc::channel();
         view.running = Some(Running {
             stop: Arc::new(AtomicBool::new(false)),
+            cycle_request: Arc::new(AtomicBool::new(false)),
+            cycle_available: Arc::new(AtomicBool::new(false)),
+            cycle_register: Arc::new(Mutex::new(SourceAccess::default())),
             resume_now: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Progress::default()),
             result,

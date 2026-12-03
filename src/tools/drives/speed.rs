@@ -1046,7 +1046,7 @@ mod tests {
     /// Runs the default 1 GiB test on the drive holding the temporary folder and prints the
     /// numbers. Writes about 2.3 GiB; run by hand with --ignored.
     #[test]
-    #[ignore]
+    #[ignore = "needs a writable local drive with room for a roughly 2.3 GiB speed test"]
     fn live_speed_test_on_this_pc() {
         let letter = std::env::temp_dir()
             .to_string_lossy()

@@ -29,6 +29,10 @@ pub struct Row {
 pub enum EndReason {
     Completed,
     Stopped,
+    Closed,
+    Logoff,
+    SystemShutdown,
+    ClosedByWindows,
     Expired,
     /// The support connection ended the session; the text says why.
     ConnectionEnded(String),
@@ -94,6 +98,21 @@ impl Session {
 
     pub fn remaining(&self, now: Instant) -> Duration {
         self.deadline.saturating_duration_since(now)
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// The local survey can finish or time out while consent for remote checks stays live.
+    pub fn stop_survey(&mut self) -> bool {
+        let running = self.running().is_some();
+        for row in &mut self.rows {
+            if matches!(row.state, CheckState::Waiting | CheckState::Running) {
+                row.state = CheckState::NotRun;
+            }
+        }
+        running
     }
 
     pub fn running(&self) -> Option<&'static str> {

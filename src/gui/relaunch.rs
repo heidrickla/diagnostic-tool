@@ -12,8 +12,8 @@ use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::recovery_view::parse_args;
 use crate::ui::wide;
+use crate::{startup_launch, StartupLaunch};
 
 const CLASS: &str = "DiagnosticToolRelaunch";
 /// Tags the message as a forwarded command line ("DRL1").
@@ -41,7 +41,11 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<String>> {
 /// What the command line asks for: a source to open, or nothing (a launch without
 /// `--recovery` only raises). A malformed request is an error and acts on nothing.
 pub fn request(args: &[String]) -> Result<Option<SourceChoice>, String> {
-    Ok(parse_args(args).transpose()?.map(|launch| launch.source))
+    match startup_launch(args)? {
+        StartupLaunch::Ordinary => Ok(None),
+        StartupLaunch::Recovery(launch) => Ok(Some(launch.source)),
+        StartupLaunch::Helper(_) => Err("The elevated helper only starts locally.".into()),
+    }
 }
 
 /// The handler for a command line, startup or forwarded.
@@ -55,7 +59,12 @@ pub fn accept(args: &[String], open: &mut dyn FnMut(SourceChoice)) -> Result<(),
 /// A forwarded launch's bytes through the same handler.
 pub fn deliver(bytes: &[u8], open: &mut dyn FnMut(SourceChoice)) -> Result<(), String> {
     let args = decode(bytes).ok_or("The forwarded launch was not a command line")?;
-    accept(&args, open)
+    open(recovery_source(&args)?);
+    Ok(())
+}
+
+fn recovery_source(args: &[String]) -> Result<SourceChoice, String> {
+    request(args)?.ok_or_else(|| "The relaunch channel only opens recovery windows.".into())
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -69,7 +78,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         } else {
             unsafe { std::slice::from_raw_parts(data.lpData as *const u8, data.cbData as usize) }
         };
-        return deliver(bytes, &mut crate::recovery_view::open_main).is_ok() as LRESULT;
+        return deliver(bytes, &mut crate::recovery_view::open_forwarded).is_ok() as LRESULT;
+    }
+    if msg == crate::command_channel::DISPATCH {
+        crate::command_channel::dispatch(l);
+        return 0;
     }
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
@@ -119,7 +132,7 @@ pub fn listen() -> Option<HWND> {
 pub fn forward(args: &[String]) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
     // A bad request is refused here, with the same words the first copy would use.
-    request(args)?;
+    recovery_source(args)?;
     let name = wide(CLASS);
     // The running copy may still be starting and not yet listening.
     let mut receiver = std::ptr::null_mut();
@@ -234,6 +247,29 @@ mod tests {
         sent.extend(elevated.split(' ').map(|t| t.trim_matches('"').to_string()));
         deliver(&encode(&sent), &mut |c| opened.push(c)).unwrap();
         assert_eq!(opened, vec![SourceChoice::Disk(3)]);
+    }
+
+    #[test]
+    fn helper_arguments_cannot_reach_the_relaunch_receiver() {
+        let helper = line(&[
+            "x",
+            "--elevated-helper",
+            "--parent",
+            "123",
+            "--link",
+            r"\\.\pipe\DiagnosticTool.Helper.0123456789abcdef0123456789abcdef",
+            "--nonce",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ]);
+        let mut opened = Vec::new();
+        assert!(matches!(
+            startup_launch(&helper),
+            Ok(StartupLaunch::Helper(_))
+        ));
+        assert!(request(&helper).is_err());
+        assert!(forward(&helper).is_err());
+        assert!(deliver(&encode(&helper), &mut |c| opened.push(c)).is_err());
+        assert!(opened.is_empty());
     }
 
     #[test]

@@ -1,0 +1,64 @@
+{
+  "body": {
+    "entries": [
+      {
+        "log_index": 120,
+        "row": {
+          "counts": [
+            {
+              "count": 3,
+              "kind": "console",
+              "state": "failed"
+            }
+          ],
+          "first_ms": 1794000000000,
+          "from": 10,
+          "last_ms": 1794000060000,
+          "row": "gap",
+          "to": 19
+        }
+      },
+      {
+        "log_index": 121,
+        "row": {
+          "action_id": "34343434343434343434343434343434",
+          "actor": "operator",
+          "args": {
+            "key": {
+              "kind": "recovery_key_withheld"
+            },
+            "password": {
+              "chars": 12,
+              "kind": "withheld"
+            },
+            "volume": {
+              "kind": "text",
+              "value": "D:"
+            }
+          },
+          "command": "bitlocker.unlock",
+          "exec_id": "23232323232323232323232323232323",
+          "kind": "session",
+          "progress": {
+            "done": 1,
+            "phase": "unlocking",
+            "total": 2
+          },
+          "row": "action",
+          "started_ms": 1794000000000,
+          "state": "running"
+        }
+      }
+    ],
+    "from": 120,
+    "session_id": "11111111111111111111111111111111",
+    "stream": "actions",
+    "to": 121,
+    "type": "catchup_page"
+  },
+  "ch": "action",
+  "v": [
+    1,
+    0
+  ]
+}

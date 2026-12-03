@@ -1,0 +1,13 @@
+[package]
+name = "support-wire"
+version = "1.0.0"
+edition = "2021"
+description = "Messages, commands, limits and the recovery key filter shared by Diagnostic Tool, its support relay and the agent"
+publish = false
+rust-version = "1.98"
+
+# Platform-neutral: the relay vendors this crate and builds it on Linux.
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = "1"

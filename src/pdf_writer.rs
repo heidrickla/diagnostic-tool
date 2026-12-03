@@ -61,6 +61,10 @@ fn ending(phase: &Phase) -> &str {
     match phase {
         Phase::Ended(EndReason::Completed) => "all checks finished",
         Phase::Ended(EndReason::Stopped) => "stopped by the computer's owner",
+        Phase::Ended(EndReason::Closed) => "Diagnostic Tool was closed",
+        Phase::Ended(EndReason::Logoff) => "the computer's owner signed out of Windows",
+        Phase::Ended(EndReason::SystemShutdown) => "Windows restarted or shut down",
+        Phase::Ended(EndReason::ClosedByWindows) => "Windows closed Diagnostic Tool",
         Phase::Ended(EndReason::Expired) => "the session time limit was reached",
         Phase::Ended(EndReason::ConnectionEnded(reason)) => reason,
         Phase::Running | Phase::Paused => "still open",
@@ -306,6 +310,12 @@ pub(crate) fn blocks(report: &Report<'_>) -> Vec<Block> {
         };
         out.push(Row(row.label.into(), text, Tone::Muted));
     }
+    out.push(Heading("Actions".into()));
+    out.extend(
+        crate::report::action_lines(report.actions)
+            .into_iter()
+            .map(|line| Para(line, Tone::Normal)),
+    );
     out
 }
 
@@ -596,13 +606,28 @@ mod tests {
             version: "9.8.7-test",
             connection: "Local checks only.",
             repair: "No repair was run in this session.",
+            actions: &EMPTY_JOURNAL,
             details: None,
         }
     }
 
+    static EMPTY_JOURNAL: crate::action_journal::JournalSnapshot =
+        crate::action_journal::JournalSnapshot {
+            entries: Vec::new(),
+            dropped: Vec::new(),
+            through: 0,
+            summaries_only: false,
+        };
+
     fn first_page(blocks: &[Block]) -> &[Block] {
         let end = blocks.iter().position(|b| *b == Block::Page).unwrap();
         &blocks[..end]
+    }
+
+    #[test]
+    fn t6a_report_includes_actions() {
+        let session = crate::report::tests::sample_session();
+        assert!(blocks(&report(&session)).contains(&Block::Heading("Actions".into())));
     }
 
     #[test]

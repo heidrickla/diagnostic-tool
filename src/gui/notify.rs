@@ -72,12 +72,11 @@ fn copy_into(buf: &mut [u16], text: &str) {
     buf[wide.len()] = 0;
 }
 
-/// Whether a run's waiting (`Progress::waiting`) is news for a person: the first time it is
-/// seen since the run last read, once (`told` remembers). Waiting for the drive needs a
-/// person to replug it; the heat pause carries on by itself and is not told.
-pub fn waiting_news(told: &mut bool, waiting: Option<&str>) -> Option<String> {
+/// A dropped drive needs a notification only when the port attempt failed or its return
+/// timed out. The waiting notice itself can appear before anyone needs to replug it.
+pub fn waiting_news(told: &mut bool, waiting: Option<&str>, needs_replug: bool) -> Option<String> {
     match waiting {
-        Some(text) if !*told => {
+        Some(text) if needs_replug && !*told => {
             *told = true;
             Some(text.to_string())
         }
@@ -93,20 +92,23 @@ pub fn waiting_news(told: &mut bool, waiting: Option<&str>) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// The guard: a person is told once each time the run starts waiting for them, not at
-    /// every look while it waits.
+    /// The guard: the notification waits for a replug request and appears once per drop.
     #[test]
     fn a_wait_is_told_once_each_time_it_starts() {
         let mut told = false;
-        assert_eq!(waiting_news(&mut told, None), None);
+        assert_eq!(waiting_news(&mut told, None, false), None);
         assert_eq!(
-            waiting_news(&mut told, Some("replug it")).as_deref(),
+            waiting_news(&mut told, Some("port cycled; waiting"), false),
+            None
+        );
+        assert_eq!(
+            waiting_news(&mut told, Some("replug it"), true).as_deref(),
             Some("replug it")
         );
-        assert_eq!(waiting_news(&mut told, Some("replug it")), None);
-        assert_eq!(waiting_news(&mut told, None), None);
+        assert_eq!(waiting_news(&mut told, Some("replug it"), true), None);
+        assert_eq!(waiting_news(&mut told, None, false), None);
         assert_eq!(
-            waiting_news(&mut told, Some("again")).as_deref(),
+            waiting_news(&mut told, Some("again"), true).as_deref(),
             Some("again")
         );
     }

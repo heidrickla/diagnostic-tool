@@ -1,0 +1,12 @@
+{
+  "body": {
+    "held": true,
+    "since_ms": 1794000000000,
+    "type": "keep_awake_state"
+  },
+  "ch": "control",
+  "v": [
+    1,
+    0
+  ]
+}

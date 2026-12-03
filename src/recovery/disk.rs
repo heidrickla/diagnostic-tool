@@ -19,6 +19,7 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED,
 };
 
+use super::source_access::{SourceAccess, SourceHandle, SourceToken};
 use super::{BlockSource, ReadError, Scope};
 
 /// The only access any source handle asks for. Never a write right.
@@ -145,6 +146,7 @@ pub(crate) struct TimedReader {
     align: usize,
     limit: Duration,
     stuck: bool,
+    access: Option<SourceAccess>,
 }
 
 impl TimedReader {
@@ -162,6 +164,7 @@ impl TimedReader {
             align,
             limit,
             stuck: false,
+            access: None,
         })
     }
 
@@ -170,6 +173,14 @@ impl TimedReader {
         if self.stuck {
             return (Timed::Stuck, &[]);
         }
+        let call = match self.access.as_ref() {
+            Some(access) => access.enter("source read").map(SourceToken::Bound),
+            None => SourceAccess::enter_unbound("source read").map(SourceToken::Unbound),
+        };
+        let call = match call {
+            Ok(call) => call,
+            Err(_) => return (Timed::Failed(ERROR_DEVICE_NOT_CONNECTED), &[]),
+        };
         if self.buffer.len < len {
             self.buffer = Aligned::new(len, self.align);
         }
@@ -211,6 +222,8 @@ impl TimedReader {
             if unsafe { WaitForSingleObject(self.event.0, grace) } != WAIT_OBJECT_0 {
                 // The driver still owns the buffer: keep it alive for good and stop reading.
                 self.stuck = true;
+                call.abandon();
+                hold_until_complete(self.event.0, call);
                 std::mem::forget(std::mem::replace(
                     &mut self.buffer,
                     Aligned::new(0, self.align),
@@ -241,6 +254,14 @@ impl TimedReader {
         if self.stuck {
             return None;
         }
+        let call = match self.access.as_ref() {
+            Some(access) => access.enter("source probe").map(SourceToken::Bound),
+            None => SourceAccess::enter_unbound("source probe").map(SourceToken::Unbound),
+        };
+        let call = match call {
+            Ok(call) => call,
+            Err(_) => return None,
+        };
         // Both live on the heap so they can be leaked if the driver keeps them.
         let mut out = vec![0u8; out_len];
         let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
@@ -274,6 +295,8 @@ impl TimedReader {
             // SAFETY: the event handle is valid.
             if unsafe { WaitForSingleObject(self.event.0, grace) } != WAIT_OBJECT_0 {
                 self.stuck = true;
+                call.abandon();
+                hold_until_complete(self.event.0, call);
                 std::mem::forget(out);
                 std::mem::forget(overlapped);
             }
@@ -290,20 +313,64 @@ impl TimedReader {
     }
 }
 
+fn hold_until_complete(event: windows_sys::Win32::Foundation::HANDLE, call: SourceToken) {
+    use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let process = unsafe { GetCurrentProcess() };
+    let mut copy = null_mut();
+    let copied = unsafe {
+        DuplicateHandle(
+            process,
+            event,
+            process,
+            &mut copy,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    if copied == 0 {
+        std::mem::forget(call);
+        return;
+    }
+    let copy = copy as usize;
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Some(call)));
+    let worker = held.clone();
+    if std::thread::Builder::new()
+        .name("source call completion".into())
+        .spawn(move || {
+            let event = Handle(copy as windows_sys::Win32::Foundation::HANDLE);
+            if unsafe { WaitForSingleObject(event.0, u32::MAX) } == WAIT_OBJECT_0 {
+                let mut call = worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some((events, figures)) = call.as_ref().and_then(SourceToken::late_log) {
+                    events.write(
+                        &super::events::Event::SourceCall {
+                            result: "abandoned source call completed; reply ignored".into(),
+                        },
+                        figures,
+                    );
+                }
+                call.take();
+            } else {
+                std::mem::forget(worker);
+            }
+        })
+        .is_err()
+    {
+        std::mem::forget(held);
+    }
+}
+
 /// A physical disk, `\\.\PhysicalDriveN`, opened for reading only, or one volume on it (an
 /// unlocked BitLocker volume, read decrypted). Needs administrator rights.
 pub struct PhysicalDisk {
     number: u32,
-    /// The disk, held from the open: the reader was proven through it to be this drive, its
-    /// identity was read through it, and a failed read asks it whether the drive is still
-    /// there.
-    held: HeldDisk,
+    /// All app-owned handles are taken together before a dropped drive's port is cycled.
+    handles: Option<SourceHandle<PhysicalHandles>>,
     /// Set for a volume: its "\\?\Volume{guid}" path, checked when a read fails.
     volume: Option<String>,
-    reader: TimedReader,
-    /// A second overlapped read-only handle on the disk, proven to be the held drive, for
-    /// the presence probe after a failed read (`answering`).
-    probe: TimedReader,
     /// The whole disk's size, which the probe's answer must still give; None when Windows
     /// did not report it for a volume's disk.
     disk_len: Option<u64>,
@@ -311,6 +378,12 @@ pub struct PhysicalDisk {
     sector: u32,
     describe: String,
     identity: Option<super::SourceId>,
+}
+
+struct PhysicalHandles {
+    held: HeldDisk,
+    reader: TimedReader,
+    probe: TimedReader,
 }
 
 pub(crate) fn open_failure(what: &str, error: u32) -> String {
@@ -326,6 +399,7 @@ impl PhysicalDisk {
     /// size and identity are read through that handle, and the overlapped reader is proven
     /// to be the held drive.
     pub fn open(number: u32) -> Result<Self, String> {
+        let unbound = SourceAccess::enter_unbound("physical source open")?;
         let what = format!("Disk {number}");
         // The size and sector queries go through the held handle, with the same read access.
         let held = HeldDisk::open_read(number).map_err(|e| open_failure(&what, e))?;
@@ -346,10 +420,15 @@ impl PhysicalDisk {
         let describe = describe_disk(number, len, identity.as_ref(), sector);
         Ok(Self {
             number,
-            held,
+            handles: Some(SourceHandle::new(
+                PhysicalHandles {
+                    held,
+                    reader,
+                    probe,
+                },
+                SourceToken::Unbound(unbound),
+            )),
             volume: None,
-            reader,
-            probe,
             disk_len: Some(len),
             len,
             sector: sector.bytes(),
@@ -364,8 +443,12 @@ impl PhysicalDisk {
     /// answers by sending READ CAPACITY to the drive every time; the geometry queries can be
     /// answered from what Windows kept, so they say nothing about the drive.
     fn answering(&mut self) -> bool {
-        let (held, volume, disk_len) = (&self.held, &self.volume, self.disk_len);
-        let probe = &mut self.probe;
+        let Some(handles) = self.handles.as_mut() else {
+            return false;
+        };
+        let handles = handles.value_mut();
+        let (held, volume, disk_len) = (&handles.held, &self.volume, self.disk_len);
+        let probe = &mut handles.probe;
         shown_answering(
             || held.still_held().is_ok() && volume.as_deref().is_none_or(volume_present),
             || {
@@ -442,6 +525,7 @@ impl PhysicalDisk {
     /// same way as a disk. A BitLocker volume reads decrypted once it is unlocked.
     /// `describe` names it for people.
     pub fn open_volume(path: &str, disk: u32, describe: String) -> Result<Self, String> {
+        let unbound = SourceAccess::enter_unbound("physical volume open")?;
         let path = path.trim_end_matches('\\');
         let what = describe.clone();
         // Which disk the volume is on comes from the volume itself, before anything else:
@@ -473,10 +557,15 @@ impl PhysicalDisk {
         let identity = source_id(&held, len, sector, Scope::Volume { offset });
         Ok(Self {
             number: disk,
-            held,
+            handles: Some(SourceHandle::new(
+                PhysicalHandles {
+                    held,
+                    reader,
+                    probe,
+                },
+                SourceToken::Unbound(unbound),
+            )),
             volume: Some(path.to_string()),
-            reader,
-            probe,
             disk_len: identity.as_ref().and_then(|id| id.disk_size),
             len,
             sector: sector.bytes(),
@@ -597,7 +686,10 @@ impl BlockSource for PhysicalDisk {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
-        let timed = match self.reader.read(offset, buf.len()) {
+        let Some(handles) = self.handles.as_mut() else {
+            return Err(ReadError::Gone(ERROR_DEVICE_NOT_CONNECTED));
+        };
+        let timed = match handles.reader.read(offset, buf.len()) {
             (Timed::Done(got), data) if got == buf.len() => {
                 buf.copy_from_slice(data);
                 return Ok(());
@@ -622,31 +714,67 @@ impl BlockSource for PhysicalDisk {
     fn identity(&self) -> Option<super::SourceId> {
         self.identity.clone()
     }
+
+    fn release_source_handles(&mut self) -> Result<(), String> {
+        self.handles = None;
+        Ok(())
+    }
+
+    fn source_handles_open(&self) -> bool {
+        self.handles.is_some()
+    }
+
+    fn bind_access(&mut self, access: SourceAccess) -> Result<(), String> {
+        if let Some(handles) = self.handles.as_mut() {
+            if handles.reader.access.is_none() {
+                let tokens = [
+                    "source disk handle",
+                    "source reader handle",
+                    "source probe handle",
+                ]
+                .into_iter()
+                .map(|name| access.enter(name))
+                .collect::<Result<Vec<_>, _>>()?;
+                handles.bind(tokens);
+            }
+            handles.reader.access = Some(access.clone());
+            handles.probe.access = Some(access);
+        }
+        Ok(())
+    }
+
+    fn source_access(&self) -> Option<SourceAccess> {
+        self.handles
+            .as_ref()
+            .and_then(|handles| handles.reader.access.clone())
+    }
 }
 
 /// A file on a (possibly failing) volume, read uncached with a time limit, never followed
 /// through a link. `len` is the file's own length; reads past it come back as zeros.
 pub struct TimedFile {
     path: std::path::PathBuf,
-    reader: TimedReader,
+    reader: SourceHandle<TimedReader>,
     len: u64,
     sector: u32,
 }
 
 impl TimedFile {
     pub fn open(path: &std::path::Path, len: u64, sector: u32) -> Result<Self, ReadError> {
+        let token = crate::handles::source_access("mounted source file handle")
+            .map_err(|_| ReadError::TimedOut)?;
         let text = path.to_string_lossy().to_string();
         let handle = open_read(
             &text,
             FLAGS | FILE_FLAG_OPEN_REPARSE_POINT,
             SHARE | FILE_SHARE_DELETE,
         )
-        .map_err(|code| classify(code, || path_present(path)))?;
+        .map_err(|code| classify_volume(code, path))?;
         let align = (sector as usize).max(4096);
         let reader = TimedReader::new(handle, align, READ_LIMIT).map_err(ReadError::Bad)?;
         Ok(Self {
             path: path.to_path_buf(),
-            reader,
+            reader: SourceHandle::new(reader, SourceToken::Unbound(token)),
             len,
             sector,
         })
@@ -654,10 +782,23 @@ impl TimedFile {
 }
 
 /// Whether the volume holding `path` is still there.
-fn path_present(path: &std::path::Path) -> bool {
-    path.ancestors()
+fn path_present(path: &std::path::Path) -> Result<bool, String> {
+    let _source = crate::handles::source_access("mounted source path presence")?;
+    Ok(path
+        .ancestors()
         .last()
-        .is_some_and(|root| std::fs::metadata(root).is_ok())
+        .is_some_and(|root| std::fs::metadata(root).is_ok()))
+}
+
+fn classify_volume(code: u32, path: &std::path::Path) -> ReadError {
+    classify_volume_presence(code, path_present(path))
+}
+
+fn classify_volume_presence(code: u32, presence: Result<bool, String>) -> ReadError {
+    match presence {
+        Ok(present) => classify(code, || present),
+        Err(_) => ReadError::TimedOut,
+    }
 }
 
 impl BlockSource for TimedFile {
@@ -681,7 +822,7 @@ impl BlockSource for TimedFile {
                 }
                 Ok(())
             }
-            (Timed::Failed(code), _) => Err(classify(code, || path_present(&path))),
+            (Timed::Failed(code), _) => Err(classify_volume(code, &path)),
             (Timed::Expired, _) => Err(ReadError::TimedOut),
             (Timed::Stuck, _) => Err(ReadError::Gone(ERROR_IO_DEVICE)),
         }
@@ -695,10 +836,15 @@ impl BlockSource for TimedFile {
 /// The volume holding the temp folder, by its GUID name.
 #[cfg(test)]
 pub(crate) fn temp_volume() -> String {
+    test_volume_of(&std::env::temp_dir())
+}
+
+#[cfg(test)]
+pub(crate) fn test_volume_of(path: &std::path::Path) -> String {
     use windows_sys::Win32::Storage::FileSystem::{
         GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
     };
-    let dir = wide(&std::env::temp_dir().to_string_lossy());
+    let dir = wide(&path.to_string_lossy());
     let mut mount = vec![0u16; 1024];
     let mut name = vec![0u16; 64];
     // SAFETY: the inputs are NUL-terminated and the outputs writable for their lengths.
@@ -719,14 +865,176 @@ pub(crate) fn temp_volume() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_stuck_reader_branches_abandon_their_call() {
+        let code = include_str!("disk.rs");
+        let production = code.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(production.matches("call.abandon();").count(), 2);
+    }
+
+    #[test]
+    fn a_transient_presence_refusal_is_not_a_missing_drive() {
+        assert_eq!(
+            classify_volume_presence(1117, Err("cycle still in flight".into())),
+            ReadError::TimedOut
+        );
+    }
+
+    #[test]
+    fn mounted_open_refusal_is_a_timeout() {
+        let source = include_str!("disk.rs");
+        let open = source.split("impl TimedFile {").nth(1).unwrap();
+        let open = open.split("/// Whether the volume").next().unwrap();
+        assert!(open.contains(".map_err(|_| ReadError::TimedOut)?"));
+    }
     use windows_sys::Win32::Foundation::GENERIC_WRITE;
     use windows_sys::Win32::Storage::FileSystem::{
         WriteFile, DELETE, FILE_APPEND_DATA, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
         WRITE_DAC, WRITE_OWNER,
     };
+    use windows_sys::Win32::System::Threading::SetEvent;
 
     fn temp(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("diagtool-{name}-{}.bin", std::process::id()))
+    }
+
+    #[test]
+    fn a_stuck_call_keeps_its_token_until_the_event_signals() {
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        assert!(!event.is_null());
+        let event = Handle(event);
+        let access = SourceAccess::default();
+        let call = access.enter("stuck read").unwrap();
+        hold_until_complete(event.0, SourceToken::Bound(call));
+        access.request_cycle().unwrap();
+        for _ in 0..3 {
+            assert_eq!(access.begin_cycle().err(), Some(vec!["stuck read"]));
+        }
+        unsafe { SetEvent(event.0) };
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while !access.holders().is_empty() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(access.holders().is_empty());
+    }
+
+    #[test]
+    fn an_abandoned_timed_call_keeps_ownership_without_blocking_reset() {
+        let event = Handle(unsafe { CreateEventW(null(), 1, 0, null()) });
+        assert!(!event.0.is_null());
+        let access = SourceAccess::default();
+        let call = access.enter("source read").unwrap();
+        call.abandon();
+        hold_until_complete(event.0, SourceToken::Bound(call));
+        let path = temp("abandoned-call-events");
+        let _ = std::fs::remove_file(&path);
+        let events = super::super::events::EventLog::default();
+        events.start(
+            path.clone(),
+            std::fs::File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path),
+        );
+        access.set_late_log(events.clone(), super::super::events::Figures::default());
+        access.request_cycle().unwrap();
+        let cycle = access.begin_cycle().unwrap();
+        cycle.mark_sent();
+        drop(cycle);
+        assert_eq!(access.abandoned(), vec!["source read"]);
+        unsafe { SetEvent(event.0) };
+        let until = std::time::Instant::now() + Duration::from_secs(1);
+        while !access.abandoned().is_empty() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(access.abandoned().is_empty());
+        let lines = std::fs::read_to_string(&path).unwrap();
+        assert!(lines.contains("abandoned source call completed; reply ignored"));
+        drop(access);
+        drop(events);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn physical_binding_replaces_the_unbound_handle_token_on_temp_files() {
+        let path = temp("registered-physical");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let name = path.to_string_lossy();
+        let held = crate::handles::HeldDisk::with_test_handle(
+            99,
+            open_read(&name, FLAGS, SHARE | FILE_SHARE_DELETE).unwrap(),
+        );
+        let reader = TimedReader::new(
+            open_read(&name, FLAGS, SHARE | FILE_SHARE_DELETE).unwrap(),
+            4096,
+            READ_LIMIT,
+        )
+        .unwrap();
+        let probe = TimedReader::new(
+            open_read(&name, FLAGS, SHARE | FILE_SHARE_DELETE).unwrap(),
+            4096,
+            READ_LIMIT,
+        )
+        .unwrap();
+        let unbound = SourceAccess::enter_unbound("physical source open").unwrap();
+        let mut disk = PhysicalDisk {
+            number: 99,
+            handles: Some(SourceHandle::new(
+                PhysicalHandles {
+                    held,
+                    reader,
+                    probe,
+                },
+                SourceToken::Unbound(unbound),
+            )),
+            volume: None,
+            disk_len: Some(4096),
+            len: 4096,
+            sector: 512,
+            describe: "test file".into(),
+            identity: None,
+        };
+        let access = SourceAccess::default();
+        disk.bind_access(access.clone()).unwrap();
+        assert_eq!(
+            access.holders(),
+            vec![
+                "source disk handle",
+                "source probe handle",
+                "source reader handle"
+            ]
+        );
+        access.request_cycle().unwrap();
+        assert!(access.begin_cycle().is_err());
+        disk.release_source_handles().unwrap();
+        let cycle = access.begin_cycle().unwrap();
+        assert!(matches!(
+            disk.read_at(0, &mut [0u8; 512]),
+            Err(ReadError::Gone(_))
+        ));
+        drop(cycle);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn timed_reader_refuses_a_call_while_its_register_is_cycling() {
+        let path = temp("timed-register");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let handle = open_read(&path.to_string_lossy(), FLAGS, SHARE | FILE_SHARE_DELETE).unwrap();
+        let mut reader = TimedReader::new(handle, 4096, READ_LIMIT).unwrap();
+        let access = SourceAccess::default();
+        reader.access = Some(access.clone());
+        access.request_cycle().unwrap();
+        let cycle = access.begin_cycle().unwrap();
+        assert!(matches!(
+            reader.read(0, 512).0,
+            Timed::Failed(ERROR_DEVICE_NOT_CONNECTED)
+        ));
+        drop(cycle);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// The guard: no source handle carries a write right, and a write through one is refused.
@@ -840,17 +1148,25 @@ mod tests {
         let volume = temp_volume();
         let disks = crate::tools::drives::device::disks_of_volume(&volume).unwrap();
         let real = disks[0];
-        let wrong = (0..64).find(|d| !disks.contains(d)).unwrap();
+        let wrong = crate::recovery::test_disks::disk_not_in(&disks);
         let refused = PhysicalDisk::open_volume(&volume, wrong, "The volume".into())
             .err()
             .expect("a volume named with a disk it is not on was opened");
-        assert!(
-            refused.contains(&format!("is on Disk {real}, not Disk {wrong}")),
-            "{refused}"
-        );
-        // With its own disk it gets as far as the read handle (administrator rights).
-        if let Err(why) = PhysicalDisk::open_volume(&volume, real, "The volume".into()) {
-            assert!(why.contains("administrator"), "{why}");
+        if disks.iter().all(|disk| *disk == real) {
+            assert!(
+                refused.contains(&format!("is on Disk {real}, not Disk {wrong}")),
+                "{refused}"
+            );
+            // A single-disk volume reaches the read handle (administrator rights).
+            if let Err(why) = PhysicalDisk::open_volume(&volume, real, "The volume".into()) {
+                assert!(why.contains("administrator"), "{why}");
+            }
+        } else {
+            assert!(refused.contains("more than one disk"), "{refused}");
+            let why = PhysicalDisk::open_volume(&volume, real, "The volume".into())
+                .err()
+                .expect("a spanned volume must not reach the read handle");
+            assert!(why.contains("more than one disk"), "{why}");
         }
         assert!(one_disk(&[], 3, "V").is_err());
         assert!(one_disk(&[3, 4], 3, "V")

@@ -751,6 +751,15 @@ impl Guard {
         })
     }
 
+    /// Opens the command's destination only when it is the folder the caller checked.
+    pub fn base_matching(&self, path: &Path, expected: Option<&FolderProof>) -> io::Result<Folder> {
+        let folder = self.base(path)?;
+        if expected.is_some_and(|proof| folder_proof(&folder.handle).ok().as_ref() != Some(proof)) {
+            return Err(io::Error::other("The command destination changed."));
+        }
+        Ok(folder)
+    }
+
     /// Checks what `create_in` opened, and removes it again through its own handle if it
     /// was just made and is refused.
     fn made(
@@ -974,6 +983,34 @@ pub(crate) fn id_of_path(path: &Path) -> io::Result<(u64, [u8; 16])> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     file_id(&file)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderProof {
+    Id(u64, [u8; 16]),
+    PathAndCreation(String, std::time::SystemTime),
+}
+
+pub fn folder_proof(file: &File) -> io::Result<FolderProof> {
+    match file_id(file) {
+        Ok((volume, id)) => Ok(FolderProof::Id(volume, id)),
+        Err(_) => fallback_folder_proof(file),
+    }
+}
+
+pub fn folder_proof_of_path(path: &Path) -> io::Result<FolderProof> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    folder_proof(&file)
+}
+
+fn fallback_folder_proof(file: &File) -> io::Result<FolderProof> {
+    let path = final_path(file).map_err(io::Error::other)?;
+    let created = file.metadata()?.created()?;
+    Ok(FolderProof::PathAndCreation(path, created))
 }
 
 /// Removes the file or empty folder behind `file` through its handle, which needs DELETE.
@@ -1217,7 +1254,7 @@ mod tests {
     #[test]
     fn the_disk_is_checked_once_per_destination_however_much_is_made() {
         let out = temp("once");
-        let other = device::disks_of_path(&out).unwrap()[0].wrapping_add(1);
+        let other = crate::recovery::test_disks::disk_not_in(&device::disks_of_path(&out).unwrap());
         let guard = Guard::new([other]);
         DISK_CHECKS.with(|n| n.set(0));
         let base = guard.base(&out).unwrap();
@@ -1246,7 +1283,7 @@ mod tests {
         let out = temp("junction-out");
         let elsewhere = temp("junction-target");
         junction_to(&out.join("link"), &elsewhere);
-        let other = device::disks_of_path(&out).unwrap()[0].wrapping_add(1);
+        let other = crate::recovery::test_disks::disk_not_in(&device::disks_of_path(&out).unwrap());
         let guard = Guard::new([other]);
         let base = guard.base(&out).unwrap();
         let why = guard
@@ -1266,17 +1303,15 @@ mod tests {
     /// recovered is put at its old path; nothing is created there, not even for a moment.
     #[test]
     fn a_creation_never_follows_a_path_changed_after_the_check() {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join(r"target\tmp");
-        std::fs::create_dir_all(&base).unwrap();
-        let out = base.join(format!("diagtool-dest-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&out);
+        let Some((source, destination, disk)) = crate::recovery::test_disks::other_disk(
+            "a_creation_never_follows_a_path_changed_after_the_check",
+        ) else {
+            return;
+        };
+        let out = destination.0.join("output");
         std::fs::create_dir_all(out.join("parent")).unwrap();
-        let source_side = temp("race-source");
-        let disk = device::disks_of_path(&source_side).unwrap()[0];
-        assert!(
-            !device::disks_of_path(&out).unwrap().contains(&disk),
-            "the temporary folder and the target folder share disk {disk}; this test needs two disks"
-        );
+        let source_side = source.0.join("race-source");
+        std::fs::create_dir(&source_side).unwrap();
         let guard = Guard::new([disk]);
         let parent = Folder::sharing_delete(&out.join("parent")).unwrap();
         guard.check_disks(&parent.handle, parent.path()).unwrap();
@@ -1329,6 +1364,45 @@ mod tests {
         );
         drop(base);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn command_folder_proof_rejects_a_different_directory() {
+        let first = temp("command-proof-first");
+        let second = temp("command-proof-second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let expected = folder_proof_of_path(&first).unwrap();
+        assert!(Guard::default()
+            .base_matching(&first, Some(&expected))
+            .is_ok());
+        assert!(Guard::default()
+            .base_matching(&second, Some(&expected))
+            .is_err());
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::remove_dir(&second).unwrap();
+    }
+
+    #[test]
+    fn fallback_folder_proof_checks_path_and_creation() {
+        let first = temp("fallback-proof-first");
+        let second = temp("fallback-proof-second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let open = |path: &Path| {
+            OpenOptions::new()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .share_mode(FILE_SHARE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+        };
+        let expected = fallback_folder_proof(&open(&first)).unwrap();
+        let other = fallback_folder_proof(&open(&second)).unwrap();
+        assert_ne!(expected, other);
+        assert_eq!(expected, fallback_folder_proof(&open(&first)).unwrap());
+        std::fs::remove_dir(&first).unwrap();
+        std::fs::remove_dir(&second).unwrap();
     }
 
     #[test]

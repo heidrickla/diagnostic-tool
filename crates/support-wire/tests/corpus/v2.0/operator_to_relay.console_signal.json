@@ -1,0 +1,15 @@
+{
+  "body": {
+    "epoch": 2,
+    "exec_id": "26262626262626262626262626262626",
+    "session_id": "11111111111111111111111111111111",
+    "signal": "interrupt",
+    "target_action_id": "33333333333333333333333333333333",
+    "type": "console_signal"
+  },
+  "ch": "control",
+  "v": [
+    2,
+    0
+  ]
+}
