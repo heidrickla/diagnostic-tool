@@ -17,7 +17,7 @@ use support_wire::session::ConsoleSignal;
 use support_wire::text::Filtered;
 
 use super::{
-    native::{Job, Terminal},
+    native::Terminal,
     run::{Offered, PermitId, RunChannel, RunGate},
     Event, Request, ScriptBlock,
 };
@@ -339,7 +339,7 @@ enum Stage {
 
 trait HandoffChannel {
     fn offer(&mut self, block: &ScriptBlock) -> io::Result<()>;
-    fn advance(&mut self, job: Option<&Job>, terminal: Option<&Terminal>) -> io::Result<Offered>;
+    fn advance(&mut self, terminal: Option<&Terminal>) -> io::Result<Offered>;
     fn owns_editor(&self) -> bool;
     fn answer_go(&mut self) -> io::Result<bool>;
     fn withdraw(&mut self) -> io::Result<()>;
@@ -350,10 +350,9 @@ impl HandoffChannel for RunChannel {
         self.offer(block)
     }
 
-    fn advance(&mut self, job: Option<&Job>, terminal: Option<&Terminal>) -> io::Result<Offered> {
-        let (Some(job), Some(terminal)) = (job, terminal) else {
-            return Err(io::ErrorKind::BrokenPipe.into());
-        };
+    fn advance(&mut self, terminal: Option<&Terminal>) -> io::Result<Offered> {
+        let terminal = terminal.ok_or(io::ErrorKind::BrokenPipe)?;
+        let job = terminal.job().ok_or(io::ErrorKind::BrokenPipe)?;
         self.poll(job, terminal.pid()?)
     }
 
@@ -385,7 +384,6 @@ fn integration_script(tag: &str, run_server: Option<u32>) -> String {
 
 pub(super) struct Engine {
     terminal: Option<Terminal>,
-    job: Option<Job>,
     input: Input,
     marks: ShellMarks,
     phase: Phase,
@@ -409,7 +407,6 @@ impl Engine {
     pub(super) fn new() -> Self {
         Self {
             terminal: None,
-            job: None,
             input: Input::default(),
             marks: ShellMarks::default(),
             phase: Phase::Starting,
@@ -599,10 +596,7 @@ impl Engine {
         let channel = channel_for(&tag);
         let script = integration_script(&tag, channel.is_some().then(std::process::id));
         let started = (|| -> io::Result<Terminal> {
-            if self.job.is_none() {
-                self.job = Some(Job::new()?);
-            }
-            let terminal = Terminal::start(&script, self.job.as_ref().expect("session job"))?;
+            let terminal = Terminal::start(&script)?;
             if let Some(size) = &self.size {
                 terminal.resize(size.cols, size.rows)?;
             }
@@ -729,7 +723,7 @@ impl Engine {
         let Some(channel) = &mut self.channel else {
             return Ok(false);
         };
-        match channel.advance(self.job.as_ref(), self.terminal.as_ref()) {
+        match channel.advance(self.terminal.as_ref()) {
             Ok(Offered::Waiting) => Ok(channel.owns_editor()),
             Ok(Offered::StartRequested) => {
                 if let Some(state) = self.start_refusal(now(), &tick_ms) {
@@ -1245,11 +1239,7 @@ mod tests {
             Ok(())
         }
 
-        fn advance(
-            &mut self,
-            _job: Option<&Job>,
-            _terminal: Option<&Terminal>,
-        ) -> io::Result<Offered> {
+        fn advance(&mut self, _terminal: Option<&Terminal>) -> io::Result<Offered> {
             if let Some(tick) = self.0.advance_tick.get() {
                 self.0.tick.set(tick);
             }
@@ -1989,8 +1979,7 @@ mod tests {
     /// Runs `body` after the integration script in a console shell and returns its output.
     fn run_integration_fixture(script: String, body: &str) -> String {
         let script = format!("{script}\n{body}\nexit 0");
-        let job = Job::new().unwrap();
-        let mut terminal = Terminal::start(&script, &job).unwrap();
+        let mut terminal = Terminal::start(&script).unwrap();
         let until = Instant::now() + Duration::from_secs(30);
         while terminal.exit_code().unwrap().is_none() {
             assert!(

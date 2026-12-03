@@ -1,12 +1,10 @@
 //! A PowerShell process tree attached to a Windows pseudoconsole.
-use std::cell::RefCell;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
@@ -60,8 +58,9 @@ fn pipe() -> io::Result<(File, File)> {
     Ok(unsafe { (File::from_raw_handle(read), File::from_raw_handle(write)) })
 }
 
-#[derive(Clone)]
-pub(super) struct Job(Rc<RefCell<Option<OwnedHandle>>>);
+/// One shell's kill-on-close job. A terminated job is spent: Windows counts a process out
+/// when its termination is requested, before it exits, and can refuse new processes then.
+pub(super) struct Job(OwnedHandle);
 
 impl Job {
     pub(super) fn new() -> io::Result<Self> {
@@ -81,53 +80,34 @@ impl Job {
                 size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         })?;
-        Ok(Self(Rc::new(RefCell::new(Some(handle)))))
+        Ok(Self(handle))
     }
 
-    fn with_handle<T>(&self, use_handle: impl FnOnce(HANDLE) -> io::Result<T>) -> io::Result<T> {
-        let handle = self.0.borrow();
-        use_handle(
-            handle
-                .as_ref()
-                .ok_or(io::ErrorKind::BrokenPipe)?
-                .as_raw_handle(),
-        )
-    }
-
-    fn close(&self) {
-        // Drop the same kernel handle even when the controller still holds a Job.
-        self.0.borrow_mut().take();
+    fn handle(&self) -> HANDLE {
+        self.0.as_raw_handle()
     }
 
     fn terminate(&self) -> io::Result<()> {
-        let result = self.with_handle(|handle| win(unsafe { TerminateJobObject(handle, 1) }));
-        if result.is_err() {
-            self.close();
-        }
-        result
+        win(unsafe { TerminateJobObject(self.handle(), 1) })
     }
 
     pub(super) fn contains(&self, pid: u32) -> io::Result<bool> {
         let process = crate::pipe_security::open_process(pid, 0)?;
         let mut inside = 0;
-        self.with_handle(|job| {
-            win(unsafe { IsProcessInJob(process.as_raw_handle(), job, &mut inside) })
-        })?;
+        win(unsafe { IsProcessInJob(process.as_raw_handle(), self.handle(), &mut inside) })?;
         Ok(inside != 0)
     }
 
     fn active(&self) -> io::Result<u32> {
         let mut stats = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        self.with_handle(|handle| {
-            win(unsafe {
-                QueryInformationJobObject(
-                    handle,
-                    JobObjectBasicAccountingInformation,
-                    std::ptr::from_mut(&mut stats).cast(),
-                    size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                    null_mut(),
-                )
-            })
+        win(unsafe {
+            QueryInformationJobObject(
+                self.handle(),
+                JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut stats).cast(),
+                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                null_mut(),
+            )
         })?;
         Ok(stats.ActiveProcesses)
     }
@@ -240,9 +220,9 @@ fn spawn(script: &str, console: &Pseudoconsole, job: &Job) -> io::Result<OwnedHa
             OwnedHandle::from_raw_handle(child.hThread),
         )
     };
-    if let Err(error) = job.with_handle(|handle| {
-        win(unsafe { AssignProcessToJobObject(handle, process.as_raw_handle()) })
-    }) {
+    if let Err(error) =
+        win(unsafe { AssignProcessToJobObject(job.handle(), process.as_raw_handle()) })
+    {
         // An unassigned process is still suspended and the job cannot clean it up.
         unsafe {
             TerminateProcess(process.as_raw_handle(), 1);
@@ -355,6 +335,11 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
+    /// This shell's job, until teardown.
+    pub(super) fn job(&self) -> Option<&Job> {
+        self.job.as_ref()
+    }
+
     pub(super) fn pid(&self) -> io::Result<u32> {
         let process = self.process.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
         let pid = unsafe { GetProcessId(process.as_raw_handle()) };
@@ -364,7 +349,9 @@ impl Terminal {
         Ok(pid)
     }
 
-    pub(super) fn start(script: &str, job: &Job) -> io::Result<Self> {
+    /// Starts PowerShell in a new job of its own; the job ends with this shell.
+    pub(super) fn start(script: &str) -> io::Result<Self> {
+        let job = Job::new()?;
         let (in_read, in_write) = pipe()?;
         let (out_read, out_write) = pipe()?;
         let output = Output::start(out_read, CONSOLE_UNACKED / OUTPUT_READ)?;
@@ -374,7 +361,7 @@ impl Terminal {
         let console = console?;
         let input = Input::start(in_write)?;
         let mut terminal = Self {
-            job: Some(job.clone()),
+            job: Some(job),
             process: None,
             console: Some(console),
             input,
@@ -472,8 +459,14 @@ impl Terminal {
 
     pub(super) fn teardown(&mut self) -> io::Result<u32> {
         let job = self.job.take().ok_or(io::ErrorKind::BrokenPipe)?;
-        // On termination failure, release the kill-on-close job before closing ConPTY.
-        let terminated = job.terminate();
+        let terminated = match job.terminate() {
+            Ok(()) => Ok(job),
+            Err(error) => {
+                // Closing the kill-on-close job stops its processes before ConPTY closes.
+                drop(job);
+                Err(error)
+            }
+        };
         self.input.requests.take();
         self.cancel_write();
         drop(self.console.take());
@@ -486,12 +479,7 @@ impl Terminal {
                 return Err(io::Error::last_os_error());
             }
         }
-        terminated?;
-        let count = Self::wait_for_exit(&job);
-        if !matches!(count, Ok(0)) {
-            job.close();
-        }
-        count
+        Self::wait_for_exit(&terminated?)
     }
 
     fn wait_for_exit(job: &Job) -> io::Result<u32> {
@@ -537,14 +525,7 @@ mod tests {
     fn local_console_pipe_and_job_handles_are_non_inheritable() {
         let (read, write) = pipe().unwrap();
         let job = Job::new().unwrap();
-        job.with_handle(|handle| {
-            let mut flags = 0;
-            win(unsafe { GetHandleInformation(handle, &mut flags) })?;
-            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
-            Ok(())
-        })
-        .unwrap();
-        for handle in [read.as_raw_handle(), write.as_raw_handle()] {
+        for handle in [job.handle(), read.as_raw_handle(), write.as_raw_handle()] {
             let mut flags = 0;
             win(unsafe { GetHandleInformation(handle, &mut flags) }).unwrap();
             assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
@@ -567,19 +548,24 @@ mod tests {
 
     #[test]
     fn conpty_reports_powershell_exit_and_stops_its_descendants() {
-        let job = Job::new().unwrap();
         let mut terminal = Terminal::start(
-            "$shell = (Get-Process -Id $PID).Path; Start-Process -FilePath $shell -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 120' -NoNewWindow; [Console]::WriteLine('child ready')",
-            &job,
+            "$shell = (Get-Process -Id $PID).Path; $child = Start-Process -FilePath $shell -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 120' -NoNewWindow -PassThru; [Console]::WriteLine(\"child ready $($child.Id).\")",
         ).unwrap();
         let mut output = Vec::new();
-        await_value(|| {
+        let child_pid = await_value(|| {
             if let Some(bytes) = terminal.output() {
                 output.extend(bytes);
             }
-            (output.windows(11).any(|bytes| bytes == b"child ready")).then_some(())
+            let text = String::from_utf8_lossy(&output);
+            let (_, rest) = text.split_once("child ready ")?;
+            rest.split_once('.')?.0.parse::<u32>().ok()
         });
-        assert!(terminal.job.as_ref().unwrap().active().unwrap() >= 2);
+        // Held open so the pid cannot be reused before the exit is seen.
+        let child =
+            crate::pipe_security::open_process(child_pid, super::super::link::SYNCHRONIZE).unwrap();
+        let job = terminal.job().unwrap();
+        assert!(job.contains(child_pid).unwrap());
+        assert!(job.active().unwrap() >= 2);
         terminal.resize(100, 30).unwrap();
         assert_eq!(
             terminal
@@ -596,8 +582,14 @@ mod tests {
         assert_eq!(await_value(|| terminal.written()).unwrap(), 7);
         assert_eq!(await_value(|| terminal.exit_code().unwrap()), 3);
         assert_eq!(terminal.teardown().unwrap(), 0);
+        // The job's count drops when termination is requested, so the exit is awaited itself.
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) },
+            WAIT_OBJECT_0
+        );
 
-        let mut reopened = Terminal::start("exit 0", &job).unwrap();
+        // The next shell starts at once, in a job of its own.
+        let mut reopened = Terminal::start("exit 0").unwrap();
         assert_eq!(await_value(|| reopened.exit_code().unwrap()), 0);
         assert_eq!(reopened.teardown().unwrap(), 0);
     }

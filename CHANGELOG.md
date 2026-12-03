@@ -6,6 +6,7 @@
 
 - A technician's click on a replica control is accepted when the control is still present, enabled and unchanged in the view showing now, however many versions the window has published since the technician saw it.
 - A friend signed in with a standard Windows account is told at once that the console is unavailable because the account is not an administrator. The administrator prompt is no longer raised for an account that cannot answer it.
+- Each console shell runs in a new job of its own. Reopening the console after a shell ended could fail with "Access is denied" because the new shell was assigned to the old shell's terminated job.
 
 ### Recovery commands
 

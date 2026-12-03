@@ -1,5 +1,6 @@
 //! Release tasks, run as `cargo xtask <command>`.
 
+mod clippy_windows;
 mod dist;
 mod icon;
 mod pe;
@@ -12,7 +13,8 @@ const USAGE: &str = "usage: cargo xtask <command>
   dist [--allow-dirty]    build dist/DiagnosticTool-<version>.exe, SHA256SUMS and build-info.txt
   repro                   build HEAD in two directories and compare the hashes
   icon [--preview <dir>]  render assets/app.ico
-  screenshots [<dir>]     render the README screenshots into docs/screenshots or <dir>";
+  screenshots [<dir>]     render the README screenshots into docs/screenshots or <dir>
+  clippy-windows [--release]  clippy -D warnings for the Windows target, from Linux too";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -23,6 +25,11 @@ fn main() -> ExitCode {
         Some("repro") if args.len() == 1 => dist::repro(),
         Some("icon") => icon_command(&args[1..]),
         Some("screenshots") => screenshots_command(&args[1..]),
+        Some("clippy-windows") => match &args[1..] {
+            [] => clippy_windows::clippy(false),
+            [flag] if flag == "--release" => clippy_windows::clippy(true),
+            _ => Err(USAGE.into()),
+        },
         _ => Err(USAGE.into()),
     };
     match outcome {
